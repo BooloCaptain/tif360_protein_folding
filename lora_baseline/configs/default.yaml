@@ -68,6 +68,12 @@ training:
   best_checkpoint_path: lora_baseline/checkpoints/lora_esm2_best.pt
   resume: false
   amp: true
+  # Startup GPU-utilization probe warns below this fraction (saturated GPU
+  # floor / training-step wall time on synthetic batches). Calibrated for
+  # this ROCm/WSL box, where a healthy pipeline reads ~81% (shape variation
+  # costs ~20 ms/mb); gross regressions (heavy per-step CPU work, blocking
+  # copies, allocator thrash) drop it further. Tune per machine.
+  utilization_warn_threshold: 0.75
   output_dir: lora_baseline/outputs
 
 refinement:

@@ -98,6 +98,7 @@ class TrainConfig:
     best_checkpoint_path: str = "lora_baseline/checkpoints/lora_esm2_best.pt"
     resume: bool = True
     amp: bool = True                  # bf16 autocast (NeRF/losses stay fp32)
+    utilization_warn_threshold: float = 0.75  # startup GPU-utilization probe
     output_dir: str = "lora_baseline/outputs"
 
 
