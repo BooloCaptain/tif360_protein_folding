@@ -18,6 +18,10 @@ from __future__ import annotations
 import torch
 from torch.utils.checkpoint import checkpoint
 
+# Cached [0, 0, 0, 1] homogeneous origin, per (device type, index, dtype).
+# Read-only after construction; keyed so CPU/fp32 tests never share GPU state.
+_ORIGIN_CACHE: dict = {}
+
 
 def build_ca_coords_nerf(bond_lengths: torch.Tensor, thetas: torch.Tensor,
                          phis: torch.Tensor) -> torch.Tensor:
@@ -62,7 +66,17 @@ def build_ca_coords_nerf(bond_lengths: torch.Tensor, thetas: torch.Tensor,
             global_tmats = torch.cat([global_tmats[:, :step], updated], dim=1)
             step *= 2
 
-        origin = torch.tensor([0.0, 0.0, 0.0, 1.0], device=device, dtype=dtype).view(1, 1, 4, 1)
+        # torch.tensor([...], device=cuda) is a BLOCKING host-to-device copy
+        # (full pipeline sync every call -- and again during checkpoint
+        # recompute in backward). Build the constant with async kernels and
+        # cache it per (device, dtype); values are identical.
+        key = (device.type, device.index, dtype)
+        origin = _ORIGIN_CACHE.get(key)
+        if origin is None:
+            origin = torch.zeros(4, device=device, dtype=dtype)
+            origin[3] = 1.0
+            origin = origin.view(1, 1, 4, 1)
+            _ORIGIN_CACHE[key] = origin
         return torch.matmul(global_tmats, origin)[..., :3, 0]
 
 

@@ -167,8 +167,12 @@ class ESM2LoRABackbone(nn.Module):
 
         # (B, T, E) => (T, B, E)
         x = x.transpose(0, 1)
-        if not padding_mask.any():
-            padding_mask = None
+        # NOTE: the historical `if not padding_mask.any(): padding_mask = None`
+        # was removed: .any() on a GPU tensor is a full device sync once per
+        # forward, which serializes the CPU/GPU pipeline. Passing an all-False
+        # mask instead is bit-identical (fair-esm attention masked_fill is a
+        # no-op with no True positions; the embedding zeroing multiplies by
+        # 1.0), verified by scripts/check_esm_forward_equiv.py + tests.
 
         with torch.no_grad():
             for idx in range(self.trunk_end):
@@ -197,8 +201,12 @@ class ESM2LoRABackbone(nn.Module):
         """
         esm = self.esm_model
         T = hidden.shape[1]
-        if padding_mask is not None and not padding_mask.any():
-            padding_mask = None
+        # NOTE: `if padding_mask is not None and not padding_mask.any():
+        # padding_mask = None` was removed -- .any() on a GPU tensor is a full
+        # device sync once per forward (the dominant GPU-idle source: it
+        # prevented the CPU from ever running ahead of the GPU). An all-False
+        # mask is bit-identical to None downstream (masked_fill no-op in
+        # fair-esm attention; the attention zeroing below multiplies by 1.0).
         if hidden.dtype != esm.embed_tokens.weight.dtype and not torch.is_autocast_enabled():
             hidden = hidden.to(esm.embed_tokens.weight.dtype)
 

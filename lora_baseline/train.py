@@ -12,6 +12,7 @@ import math
 import os
 import random
 import time
+import traceback
 from typing import List, Optional
 
 import numpy as np
@@ -22,7 +23,7 @@ from .config import Config, load_config, lr_multiplier_at
 from .data import MaxTokensBatchSampler, ProteinDataset, TrunkCacheReader, collate_fn
 from .losses import compute_losses
 from .models import build_model
-from .models.esm2_lora import ESM2_650M_LAYERS
+from .models.esm2_lora import ESM2_650M_DIM, ESM2_650M_LAYERS
 
 import warnings
 warnings.filterwarnings("ignore", message=".*bgemm_internal_cublaslt.*")
@@ -103,7 +104,7 @@ def build_train_loader(cfg: Config, raw, trunk_end: int) -> DataLoader:
         megabatch_size=cfg.training.megabatch_size, seed=cfg.training.seed,
     )
     return DataLoader(ds, batch_sampler=sampler, collate_fn=collate_fn,
-                      num_workers=2, persistent_workers=True, pin_memory=False)
+                      num_workers=2, persistent_workers=True, pin_memory=True)
 
 
 def _pack_batches(lengths, max_tokens: int) -> list:
@@ -192,6 +193,84 @@ def save_checkpoint(path: str, model, optimizer, scheduler, global_step: int,
     os.replace(tmp, path)
 
 
+def _synthetic_probe_batch(cfg: Config) -> dict:
+    """Tiny fabricated batch for the startup pipeline-sync probe.
+
+    Deliberately synthetic (never touches the DataLoader) so the probe
+    cannot shift dataset RNG state or consume sampler items.
+    """
+    B, L = 2, 64
+    batch = {
+        "tokens": torch.randint(4, 25, (B, L), dtype=torch.long),
+        "mask_1d": torch.ones(B, L),
+        "mask_3d": torch.ones(B, L),
+        "angles": torch.randn(B, L, 4) * 0.5,
+        "distances": torch.full((B, L), 3.8),
+        "coords": torch.randn(B, L, 3) * 8.0,
+    }
+    if bool(cfg.cache.enabled):
+        # Cached mode: all-False tail padding mask (the exact case the old
+        # `padding_mask.any()` check used to sync on).
+        T = L + 2
+        batch["trunk_hidden"] = torch.randn(B, T, ESM2_650M_DIM,
+                                             dtype=torch.bfloat16)
+        batch["tail_padding_mask"] = torch.zeros(B, T, dtype=torch.bool)
+    return batch
+
+
+def _probe_hidden_syncs(model, cfg: Config, device: torch.device) -> None:
+    """Startup guard: run one synthetic training step under CUDA sync-debug
+    mode and warn loudly if a hidden device synchronization is detected.
+
+    Hidden syncs in the hot path (branching on GPU tensors, .item() per
+    microbatch, blocking H2D copies) drain the GPU queue every step and
+    re-serialize the CPU/GPU pipeline, costing ~25-30% of GPU utilization
+    (measured 2026-11-20). This probe catches such regressions at startup
+    instead of after hours of slow training. Pinned by
+    lora_baseline/tests/test_pipeline_async.py; measure impact with
+    lora_baseline/bench_gpu_util.py.
+
+    Best-effort: silently skips on CPU or on stacks where the (prototype)
+    sync-debug mode is unavailable. State-safe: restores the CUDA RNG,
+    zeroes gradients, and never touches the data pipeline.
+    """
+    if device.type != "cuda":
+        return
+    rng_state = torch.cuda.get_rng_state()
+    model.zero_grad(set_to_none=True)
+    batch = _synthetic_probe_batch(cfg)
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            losses = compute_losses(model, batch, cfg, device)
+            losses["total"].backward()
+            del losses
+            print("[INFO] Pipeline sync check: OK -- no hidden device syncs "
+                  "in the training step.")
+        except RuntimeError as exc:
+            print(f"[WARN] Hidden device sync detected in the training step: {exc}\n"
+                  "[WARN] A synchronizing operation drains the GPU queue every "
+                  "microbatch and regresses GPU utilization by ~25-30%. "
+                  "Traceback:")
+            traceback.print_exc()
+            print("[WARN] Fix the sync above before long training runs; measure "
+                  "the impact with `python -m lora_baseline.bench_gpu_util "
+                  "--config <cfg>` and see "
+                  "lora_baseline/tests/test_pipeline_async.py.")
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+    except Exception:
+        # set_sync_debug_mode is a prototype feature; never let the guard
+        # break training startup.
+        try:
+            torch.cuda.set_sync_debug_mode("default")
+        except Exception:
+            pass
+    finally:
+        torch.cuda.set_rng_state(rng_state)
+        model.zero_grad(set_to_none=True)
+
+
 def _check_checkpoint_cache_mode(path: str, cfg: Config) -> None:
     """Refuse to resume across cache modes (different training semantics).
 
@@ -264,6 +343,7 @@ def main(argv: Optional[list] = None) -> None:
           f"rank={cfg.lora.rank}, alpha={cfg.lora.alpha})...")
     model = build_model(cfg).to(device)
     model.train()
+    _probe_hidden_syncs(model, cfg, device)
 
     optimizer = build_optimizer(model, cfg)
     scheduler = build_scheduler(optimizer, cfg)
@@ -316,7 +396,12 @@ def main(argv: Optional[list] = None) -> None:
     accum = cfg.training.accumulation_steps
     optimizer.zero_grad(set_to_none=True)
 
-    run_avg = {"nll": 0.0, "disto": 0.0, "3d_local": 0.0}
+    # Running loss averages live ON THE GPU: .item() per microbatch is a full
+    # device sync that re-serializes the pipeline every ~150 ms (the CPU can
+    # never enqueue the next microbatch while the GPU still works). One host
+    # sync per log interval instead; logged values are identical up to fp32
+    # summation order.
+    run_avg = torch.zeros(3, device=device)   # [nll, disto, 3d_local]
     micro_batches = 0
     t0 = time.time()
     start_tokens = total_tokens  # exclude tokens loaded from a checkpoint
@@ -327,9 +412,9 @@ def main(argv: Optional[list] = None) -> None:
             total_tokens += int(batch["mask_1d"].sum())
 
             (losses["total"] / accum).backward()
-            run_avg["nll"] += losses["nll"].item()
-            run_avg["disto"] += losses["disto"].item()
-            run_avg["3d_local"] += losses["3d_local"].item()
+            run_avg[0] += losses["nll"].detach()
+            run_avg[1] += losses["disto"].detach()
+            run_avg[2] += losses["3d_local"].detach()
             micro_batches += 1
             # Free the prediction tensors (pred_1d, disto_logits,
             # pred_coords) before the next forward pass instead of letting
@@ -350,20 +435,20 @@ def main(argv: Optional[list] = None) -> None:
                 denom = cfg.training.log_interval * accum
                 lr_now = optimizer.param_groups[0]["lr"]
                 tok_s = (total_tokens - start_tokens) / max(1e-9, time.time() - t0)
+                avg = (run_avg / denom).tolist()   # the one host sync per interval
                 print(f"Step {global_step:6d} | tokens {total_tokens / 1e6:6.2f}M "
                       f"({tok_s / 1e3:5.1f}k/s) | lr {lr_now:.2e} | "
-                      f"NLL {run_avg['nll'] / denom:7.4f} | "
-                      f"Disto {run_avg['disto'] / denom:7.4f} | "
-                      f"3D {run_avg['3d_local'] / denom:7.4f}")
+                      f"NLL {avg[0]:7.4f} | "
+                      f"Disto {avg[1]:7.4f} | "
+                      f"3D {avg[2]:7.4f}")
                 with open(metrics_csv, "a", newline="") as fh:
                     writer = csv.writer(fh)
                     if write_header:
                         writer.writerow(["step", "tokens", "lr", "nll", "disto", "3d_local"])
                         write_header = False
                     writer.writerow([global_step, total_tokens, lr_now,
-                                     run_avg["nll"] / denom, run_avg["disto"] / denom,
-                                     run_avg["3d_local"] / denom])
-                run_avg = {k: 0.0 for k in run_avg}
+                                     avg[0], avg[1], avg[2]])
+                run_avg = torch.zeros_like(run_avg)
 
             if global_step % cfg.training.checkpoint_interval == 0:
                 save_checkpoint(ckpt_path, model, optimizer, scheduler,
@@ -396,6 +481,14 @@ def main(argv: Optional[list] = None) -> None:
                     writer.writerow([global_step, val["nll"], val["disto"],
                                      val["3d_local"], val["total"],
                                      best_value, int(is_best)])
+                # Validation allocates huge long-chain blocks (distogram
+                # tensors up to ~0.5 GiB for 1024-res proteins). Left in the
+                # caching allocator, they fragment the pool and the async
+                # training loop degrades over time (fragmentation-driven
+                # cudaMalloc/cudaFree cycles each sync the device). Drop the
+                # cache here -- the pipeline is already drained after
+                # validation, so this single sync is free.
+                torch.cuda.empty_cache()
 
             if global_step >= cfg.training.total_steps:
                 break

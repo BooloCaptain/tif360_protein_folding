@@ -37,8 +37,14 @@ def distogram_cross_entropy(
     target_bins_masked = target_bins.clone()
     target_bins_masked[mask_2d == 0] = -100  # ignore index
 
-    if (target_bins_masked == -100).all():
-        return torch.tensor(0.0, device=device, requires_grad=True)
+    # NOTE: the historical degenerate-input guard
+    #   `if (target_bins_masked == -100).all(): return torch.tensor(0.0, ...)`
+    # was removed: branching on a GPU tensor is a full device sync every
+    # microbatch. The unguarded path is semantically equivalent for the
+    # all-masked case: F.cross_entropy(ignore_index=-100, reduction='none')
+    # yields exact zeros, the per-protein denominators below are clamped to
+    # 1.0, so the loss is exactly 0.0 and its gradient contribution is exactly
+    # zero -- identical to the leaf-tensor the guard used to return.
 
     raw_loss = F.cross_entropy(
         disto_logits.float().permute(0, 3, 1, 2),
