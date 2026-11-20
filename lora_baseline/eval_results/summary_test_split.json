@@ -1,0 +1,7 @@
+{
+  "_source": "Transcribed from the console output of 'python -m lora_baseline.evaluate' on the true CASP12 test split (39 proteins), best checkpoint step 5200. The per-protein CSV for this run was overwritten by the subsequent 984-protein evaluation, so these summary values are preserved here for analysis.",
+  "Global": {"n": 39, "base_tm_score": 0.128, "refined_tm_score": 0.279, "base_gdt_ts": 0.054, "refined_gdt_ts": 0.143, "base_rmsd": 29.5, "refined_rmsd": 16.3, "base_clash_severity": 0.15, "refined_clash_severity": 0.46},
+  "Short": {"n": 16, "base_tm_score": 0.186, "refined_tm_score": 0.329, "base_gdt_ts": 0.117, "refined_gdt_ts": 0.243, "base_rmsd": 15.1, "refined_rmsd": 10.6, "base_clash_severity": 0.16, "refined_clash_severity": 0.09},
+  "Medium": {"n": 20, "base_tm_score": 0.097, "refined_tm_score": 0.260, "base_gdt_ts": 0.011, "refined_gdt_ts": 0.083, "base_rmsd": 34.3, "refined_rmsd": 18.9, "base_clash_severity": 0.15, "refined_clash_severity": 0.55},
+  "Long": {"n": 3, "base_tm_score": 0.025, "refined_tm_score": 0.142, "base_gdt_ts": 0.0, "refined_gdt_ts": 0.006, "base_rmsd": 74.0, "refined_rmsd": 28.8, "base_clash_severity": 0.11, "refined_clash_severity": 1.77}
+}

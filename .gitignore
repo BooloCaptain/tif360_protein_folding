@@ -8,7 +8,7 @@ venv/
 
 # Runtime artifacts
 checkpoints/
-outputs/
+outputs*/
 
 # Data
 sidechainnet_data/
@@ -17,3 +17,5 @@ sidechainnet_data/
 .pytest_cache/
 
 *.html
+
+cache/

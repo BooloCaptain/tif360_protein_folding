@@ -1,0 +1,88 @@
+# End-to-end smoke config: 3 optimizer steps of real training + checkpoint,
+# then a 2-protein evaluation. Uses the same conventions as default.yaml.
+
+device: cuda
+
+lora:
+  num_layers: 2
+  rank: 4
+  alpha: 8.0
+  dropout: 0.05
+
+model:
+  d_pair: 128
+  disto_bins: 64
+  disto_min: 2.0
+  disto_max: 22.0
+  geom_hidden: 128
+  attn_extract_layers: 6
+  rel_pos_clamp: 32
+  gradient_checkpointing: false
+
+data:
+  casp_version: 12
+  thinning: 30
+  scn_dir: ./sidechainnet_data
+  train_split: train
+  eval_split: test
+  val_split: [valid-10, valid-20]
+  val_max_len: 1024
+  crop_len: 200
+  max_len_eval: 1024
+  min_valid_len: 15
+  eval_subset_size: 2
+
+loss:
+  lambda_geom: 0.1
+  lambda_mse: 0.1
+  lambda_disto: 0.2
+  lambda_3d: 1.0
+  logvar_clamp: 4.0
+  disto_label_smoothing: 0.05
+  disto_contact_threshold: 8.0
+  disto_seq_weight_scale: 4.0
+  disto_seq_weight_ref: 100.0
+  window_3d: 16
+
+training:
+  seed: 42
+  total_steps: 3
+  warmup_steps: 2
+  decay_steps: 3
+  min_lr_ratio: 0.01
+  lr_lora: 5.0e-4
+  lr_head: 5.0e-4
+  weight_decay: 1.0e-4
+  max_tokens: 2500
+  accumulation_steps: 2
+  megabatch_size: 200
+  grad_clip: 1.0
+  log_interval: 1
+  checkpoint_interval: 3
+  checkpoint_path: lora_baseline/outputs/smoke_checkpoint.pt
+  valid_interval: 3
+  best_metric: val_total
+  best_checkpoint_path: lora_baseline/outputs/smoke_best.pt
+  resume: false
+  amp: true
+  output_dir: lora_baseline/outputs/smoke
+
+refinement:
+  steps: 2
+  lr: 1.0
+  max_iter: 5
+  line_search: strong_wolfe
+  contact_cutoff: 16.0
+  entropy_cutoff: 4.0
+  logvar_threshold_theta: -1.0
+  logvar_threshold_tau: -2.0
+  clash_cutoff: 3.8
+  clash_exclusion: 2
+  clash_weight: 10.0
+  early_stop_loss: 0.1
+
+evaluation:
+  output_dir: lora_baseline/outputs/smoke_eval
+  checkpoint_path: lora_baseline/outputs/smoke_checkpoint.pt
+  short_max: 200
+  medium_max: 500

@@ -1,0 +1,108 @@
+# LoRA-ESM2 baseline configuration.
+# Every value mirrors the legacy benchmark conventions (see lora_baseline/README.md).
+
+device: cuda
+
+lora:
+  num_layers: 6            # adapt ESM-2 layers 27..32 (0-indexed)
+  rank: 8
+  alpha: 16.0
+  dropout: 0.05
+  target_modules: [q_proj, k_proj, v_proj, out_proj]
+
+model:
+  d_pair: 128
+  disto_bins: 64
+  disto_min: 2.0
+  disto_max: 22.0
+  geom_hidden: 256
+  attn_extract_layers: 6   # 6 layers x 20 heads = 120 attention channels
+  rel_pos_clamp: 32
+  gradient_checkpointing: false
+
+data:
+  casp_version: 12
+  thinning: 30
+  scn_dir: ./sidechainnet_data
+  train_split: train
+  eval_split: train-eval
+  # Single validation pool: printed every pass AND used for best-model
+  # selection (~155 held-out proteins; set to `valid-10` for a pure OOD gauge).
+  val_split: [valid-10, valid-20, valid-30, valid-40, valid-50]
+  val_max_len: 1024
+  crop_len: 200
+  max_len_eval: 1024
+  min_valid_len: 15
+  eval_subset_size: 50    # null = full split, 984 + train-eval = legacy paper leaky set for comparison
+
+loss:
+  lambda_geom: 0.1
+  lambda_mse: 0.1            # compass term inside the Gaussian NLL
+  lambda_disto: 0.2
+  lambda_3d: 1.0
+  logvar_clamp: 4.0
+  disto_label_smoothing: 0.05
+  disto_contact_threshold: 8.0
+  disto_seq_weight_scale: 4.0
+  disto_seq_weight_ref: 100.0
+  window_3d: 16
+
+training:
+  seed: 42
+  total_steps: 4000
+  warmup_steps: 100
+  decay_steps: 4000
+  min_lr_ratio: 0.01
+  lr_lora: 2.0e-4
+  lr_head: 5.0e-4
+  weight_decay: 1.0e-3
+  max_tokens: 2500
+  accumulation_steps: 8     # ~20,000 tokens per optimizer step
+  megabatch_size: 10000
+  grad_clip: 1.0
+  log_interval: 10
+  checkpoint_interval: 100
+  checkpoint_path: lora_baseline/checkpoints/lora_esm2.pt
+  valid_interval: 100              # validation (valid-10) every N optimizer steps
+  best_metric: val_total            # val_nll | val_disto | val_3d_local | val_total
+  best_checkpoint_path: lora_baseline/checkpoints/lora_esm2_best.pt
+  resume: false
+  amp: true
+  output_dir: lora_baseline/outputs
+
+refinement:
+  steps: 4                 # tuned: 5 -> 8 (TM 0.343->0.345, clash 0.26->0.25 on
+                           # held-out validation; see outputs/analysis/refinement_tuning.json)
+  lr: 1.0
+  max_iter: 20
+  line_search: strong_wolfe
+  contact_cutoff: 16.0
+  entropy_cutoff: 4.0      # tuned: admits ~100% of pairs at convergence -- the
+                           # trained distogram is confident everywhere (entropy p50 1.59);
+                           # tighter percentile cutoffs (p50/p75) sharply REDUCED TM
+  logvar_threshold_theta: -1.0  # tuned: freezes 99% of thetas -- correct for this
+                           # sharp head; freeing confident thetas wrecks local geometry
+  logvar_threshold_tau: -2.0    # tuned: freezes 29% of taus at convergence
+  clash_cutoff: 3.8
+  clash_exclusion: 2
+  clash_weight: 10.0       # tuned: 25 trades TM -0.015 for clash -0.04; keep 10
+  early_stop_loss: 0.1
+
+evaluation:
+  output_dir: lora_baseline/eval_results
+  checkpoint_path: lora_baseline/checkpoints/lora_esm2_best.pt
+  short_max: 200
+  medium_max: 500
+
+cache:
+  # Full-length frozen-trunk embedding cache. Extract first:
+  #   python -m lora_baseline.cache_embeddings --config lora_baseline/configs/default.yaml
+  # SEMANTICS: cached training feeds the LoRA tail trunk features computed on
+  # the FULL sequence (crops are sliced from the cache); live training
+  # computes them on the crop only. Checkpoints record cache_mode and cannot
+  # be resumed across modes. Cached mode also drops train proteins > max_len
+  # (~0.6% of the split). evaluate.py always runs live (never cached).
+  enabled: true
+  dir: lora_baseline/cache
+  max_len: 1024
+  min_free_gb: 8.0   # checked against the REAL backing store (Windows host under WSL)

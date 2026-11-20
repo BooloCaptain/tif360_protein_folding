@@ -1,0 +1,62 @@
+{
+  "Global": {
+    "n": 49,
+    "base_tm_score": 0.10406284667313703,
+    "base_gdt_ts": 0.04836534249180989,
+    "base_rmsd": 29.38208670518836,
+    "base_helix_drmsd": 0.766563398970498,
+    "base_sheet_drmsd": 0.581113921629416,
+    "base_clash_severity": 0.18960962908304468,
+    "refined_tm_score": 0.2700708824489025,
+    "refined_gdt_ts": 0.1657163576559493,
+    "refined_rmsd": 14.523533290746261,
+    "refined_helix_drmsd": 0.7972512827979193,
+    "refined_sheet_drmsd": 0.7365278766767399,
+    "refined_clash_severity": 0.5543616379858279
+  },
+  "Short": {
+    "n": 30,
+    "base_tm_score": 0.1228815053559157,
+    "base_gdt_ts": 0.07435772121529653,
+    "base_rmsd": 15.255817429224651,
+    "base_helix_drmsd": 0.6008803391685853,
+    "base_sheet_drmsd": 0.4576797097921371,
+    "base_clash_severity": 0.2153276912868023,
+    "refined_tm_score": 0.29278325272906963,
+    "refined_gdt_ts": 0.22563048485148585,
+    "refined_rmsd": 9.901987353960672,
+    "refined_helix_drmsd": 0.643544075007622,
+    "refined_sheet_drmsd": 0.6225110828876496,
+    "refined_clash_severity": 0.1394998865822951
+  },
+  "Medium": {
+    "n": 16,
+    "base_tm_score": 0.08611814195021916,
+    "base_gdt_ts": 0.00869813410248684,
+    "base_rmsd": 39.33274483680725,
+    "base_helix_drmsd": 0.9488155255094171,
+    "base_sheet_drmsd": 0.6494218786557515,
+    "base_clash_severity": 0.15448966901749372,
+    "refined_tm_score": 0.25582577241849863,
+    "refined_gdt_ts": 0.08385126403001947,
+    "refined_rmsd": 19.389831483364105,
+    "refined_helix_drmsd": 0.8963166894391179,
+    "refined_sheet_drmsd": 0.7620046903689702,
+    "refined_clash_severity": 0.8126936790067703
+  },
+  "Long": {
+    "n": 3,
+    "base_tm_score": 0.011581351700912235,
+    "base_gdt_ts": 0.0,
+    "base_rmsd": 117.57460276285808,
+    "base_helix_drmsd": 1.230471909046173,
+    "base_sheet_drmsd": 1.3031463623046875,
+    "base_clash_severity": 0.1197354607284069,
+    "refined_tm_score": 0.11892109980938466,
+    "refined_gdt_ts": 0.0031889183722090798,
+    "refined_rmsd": 34.78540229797363,
+    "refined_helix_drmsd": 1.6010315815607707,
+    "refined_sheet_drmsd": 1.6856197118759155,
+    "refined_clash_severity": 3.3252082665761313
+  }
+}
