@@ -118,7 +118,7 @@ class RefinementConfig:
     logvar_threshold_tau: float = -2.0      # residues below this are rigid (tau)
     clash_cutoff: float = 3.8
     clash_exclusion: int = 2          # ignore |i - j| <= this in steric term
-    clash_weight: float = 10.0
+    clash_weight: float = 25.0
     early_stop_loss: float = 0.1
 
 

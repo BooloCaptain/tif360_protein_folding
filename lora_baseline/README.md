@@ -87,8 +87,10 @@ Semantics (important):
    `z_ij = h_i^L + h_j^R + (h_i^L ⊙ h_j^R)/√d_pair`, **+** LayerNorm(Linear(attn))
    **+** clamped (±32) relative position embeddings → GELU MLP distogram head,
    64 bins over 2–22 Å, symmetrized logits.
-4. **Loss**: `0.1·(NLL + 0.1·compass) + 0.2·distoCE + 1.0·windowed-dRMSD`
-   (NeRF + 3D loss in fp32; rest under bf16 autocast).
+4. **Loss**: `0.1·(NLL + 0.1·compass) + 0.66·distoCE + 1.0·windowed-dRMSD`
+   (NeRF + 3D loss in fp32; rest under bf16 autocast). The distogram CE is
+   a seq-weighted mean in nats; contacts are not upweighted by default
+   (see `loss.disto_contact_weight`).
 5. **Refinement (inference)**: L-BFGS on (μ_θ, μ_τ) with confidence-masked
    freezing (log σ²_θ < −1, log σ²_τ < −2), distogram-attraction (d < 16 Å,
    entropy < 4) + softened steric penalty (3.8 Å, |i−j| > 2, weight 10).
@@ -126,22 +128,21 @@ with `python -m lora_baseline.evaluate --checkpoint lora_baseline/checkpoints/lo
 
 ## Refinement hyperparameters (tuned)
 
-Tuned on the best checkpoint (step 5200) over 24 length-stratified held-out
-validation proteins via `python -m lora_baseline.tune_refinement` (results in
+Tuned on the best checkpoint over 24 length-stratified held-out validation
+proteins via `python -m lora_baseline.tune_refinement` (results in
 `outputs/analysis/refinement_tuning.json`). Findings:
 
-* **The legacy thresholds held up at convergence.** The mid-training
-  miscalibration seen at step 300 (tau frozen 0%, entropy admitting 94% of
-  pairs) self-corrected: by step 5200 the tau threshold freezes a healthy 29%
-  and the distogram entropy dropped to p50 = 1.59, so the 4.0 cutoff admits
-  all pairs legitimately.
-* **Percentile-derived heuristics failed:** freezing only the most confident
-  30% of thetas (p30 = -4.41) freed 70% of near-perfect bond-angle predictions
-  and *wrecked* local geometry (TM 0.343 -> 0.099, below the unrefined 0.120).
-  For a sharp, well-calibrated head, freeze-almost-everything is correct.
-* **Only change adopted: `steps: 5 -> 8`** (TM 0.343 -> 0.345, clash 0.26 ->
-  0.25). `clash_weight: 25` trades TM -0.015 for clash -0.04 if steric
-  cleanliness matters more than TM; `contact_cutoff: 12` hurt.
+* **Absolute thresholds hold up; percentile-derived heuristics fail.**
+  Freezing only the most confident 30% of angles or restricting attraction
+  to the low-entropy tail of the distogram starves L-BFGS and sharply reduces
+  TM (0.19 -> 0.07). The distogram attraction is the main refinement gain
+  even when the distogram is noisy.
+* **`clash_weight: 25`** beats 10 on both TM and clash severity (TM 0.197 vs
+  0.194, clash 0.27 vs 0.32). `contact_cutoff: 12` hurts; `steps: 8` is
+  marginal at twice the cost.
+* Re-run the tuner after any retrain: the confidence distributions (logvar
+  percentiles, distogram entropy) shift with training length and architecture
+  changes.
 
 ## Notes for 16 GB GPUs
 
@@ -180,7 +181,12 @@ validation proteins via `python -m lora_baseline.tune_refinement` (results in
 * `ca_to_internal_targets` dead-zone backfill; cascading NeRF mask (gap →
   itself + 3 following residues invalid).
 * NLL logvar clamp ±4; compass λ_mse = 0.1; distogram CE: label smoothing 0.05,
-  seq-sep weight `1+4·clamp(sep/100)`, contact(<8 Å) ×2, per-protein mean.
+  seq-sep weight `1+4·clamp(sep/100)`, i==j diagonal excluded, per-protein
+  seq-weighted mean; contact upweight via `disto_contact_weight` (1.0 =
+  calibrated probabilities). Windowed dRMSD supervises only unbroken pairs
+  (no masked residue between endpoints). The dataset masks residues with
+  non-finite coords or CA-CA bonds outside [2, 4.5] A, so no corrupt target
+  is ever supervised.
 * Metrics: Kabsch, TM (`d0=1.24·∛(L−15)−1.8`), GDT-TS (1/2/4/8 Å), contiguous
   SS dRMSD (blocks ≥4), clash severity (3.8 Å, |i−j|≥3, per-residue).
 * Fixed legacy bugs: no silent split fallback to `train`; explicit split

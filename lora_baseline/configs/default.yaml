@@ -1,24 +1,37 @@
-# LoRA-ESM2 baseline configuration.
-# Every value mirrors the legacy benchmark conventions (see lora_baseline/README.md).
+# LoRA-ESM2 long-run configuration (30k steps, TM 0.4+ target).
+# Deviates from the legacy benchmark conventions (lora_baseline/README.md):
+# capacity (rank/d_pair/attn layers), crop 288, disto-first loss balance,
+# and a 30k-step cosine schedule. See git history for the legacy values.
 
 device: cuda
 
 lora:
-  num_layers: 6            # adapt ESM-2 layers 27..32 (0-indexed)
-  rank: 8
-  alpha: 16.0
+  num_layers: 6
+  # rank 16 (was 8): doubles adapter capacity; alpha doubled to keep
+  # the alpha/rank = 2.0 scaling intact.
+  rank: 16
+  alpha: 32.0
   dropout: 0.05
   target_modules: [q_proj, k_proj, v_proj, out_proj]
 
 model:
-  d_pair: 128
+  # d_pair 256 (was 128): wider pair track + distogram MLP; cheap at
+  # crop 288 and the main 2D-capacity lever alongside attn_extract_layers.
+  d_pair: 256
   disto_bins: 64
   disto_min: 2.0
   disto_max: 22.0
   geom_hidden: 256
-  attn_extract_layers: 6   # 6 layers x 20 heads = 120 attention channels
+  # 12 (was 6): doubles the attention channels feeding the 2D track
+  # (120 -> 240). Moves the frozen-trunk boundary (trunk_end 27 -> 21),
+  # so the cache is re-extracted on startup (rebuild_on_mismatch: true,
+  # ~10 min, same disk footprint).
+  attn_extract_layers: 12
   rel_pos_clamp: 32
-  gradient_checkpointing: false
+  # true (was false): 12 retained attention layers + crop 288 do not fit
+  # 16 GB without checkpointing. Flip back off if bench_gpu_util shows
+  # VRAM headroom (~30% throughput recovery).
+  gradient_checkpointing: true
 
 data:
   casp_version: 12
@@ -30,43 +43,84 @@ data:
   # selection (~155 held-out proteins; set to `valid-10` for a pure OOD gauge).
   val_split: [valid-10, valid-20, valid-30, valid-40, valid-50]
   val_max_len: 1024
-  crop_len: 200
+  # crop 288 (was 200): at crop 200 the LoRA layers never trained on a
+  # pair with separation > 200 while 59% of the CASP12 test split is
+  # >= 200 residues. Free change in cached mode (crops are sliced from
+  # the full-length cache; no re-extraction needed).
+  crop_len: 288
   max_len_eval: 1024
   min_valid_len: 15
-  eval_subset_size: 50    # null = full split, 984 + train-eval = legacy paper leaky set for comparison
+  # Real 39-protein CASP12 test split (was train-eval/50, a leaky gauge).
+  # Evaluate at milestones only -- do not iterate against test.
+  eval_split: test
+  eval_subset_size: null
 
 loss:
   lambda_geom: 0.1
   lambda_mse: 0.1            # compass term inside the Gaussian NLL
-  lambda_disto: 0.2
+  # Distogram CE is a seq-weighted mean in nats (seq weights in the
+  # denominator, i==j diagonal excluded). 1.0 (was 0.66, calibrated for
+  # crop 200): disto-first balance for crop 288 -- the distogram drives
+  # the refinement-stage TM gain. Ablate 1.5 only if val_disto responds
+  # and the angle track does not degrade.
+  lambda_disto: 1.0
   lambda_3d: 1.0
   logvar_clamp: 4.0
-  disto_label_smoothing: 0.05
+  # 0.0 (was 0.05): PyTorch smoothing spreads 5% mass uniformly over all
+  # 64 bins -- a ~0.43-nat CE floor on a perfect model plus a pull of
+  # expected distance toward ~12 A (+0.35 A on true contacts). Removing
+  # it sharpens the distributions the refinement stage consumes. NOTE:
+  # val_disto drops ~0.4 nats from this change alone -- do not compare
+  # val_disto across it; compare refined TM instead.
+  disto_label_smoothing: 0.0
   disto_contact_threshold: 8.0
+  # Target-dependent CE weight: values above 1.0 inflate the predicted
+  # odds of <8 A bins, breaking calibration for the refinement stage
+  # (entropy cutoffs, soft contact potentials). Keep 1.0 for calibrated
+  # probabilities.
+  disto_contact_weight: 1.0
   disto_seq_weight_scale: 4.0
   disto_seq_weight_ref: 100.0
-  window_3d: 16
+  # 24 (was 16): window is the MAX sequence separation (seq_sep <= window
+  # in drmsd.py -- the "half-width" wording in config.py is wrong).
+  # 24 supervises helix-turn-helix / strand-pair spans for a cleaner base
+  # fold without full-chain NeRF lever-arm instability.
+  window_3d: 24
 
 training:
   seed: 42
-  total_steps: 4000
-  warmup_steps: 100
-  decay_steps: 4000
-  min_lr_ratio: 0.01
+  # 30k steps ~ 560M tokens. The 5k run was LR-starved, not converged
+  # (val_disto still falling when cosine hit 1% of peak). Extend to 40k
+  # if val_disto is still falling near the end.
+  total_steps: 30000
+  warmup_steps: 500
+  # MUST equal total_steps.
+  decay_steps: 30000
+  # 0.05 (was 0.01): 0.01 starves the last ~20% of the run.
+  min_lr_ratio: 0.05
   lr_lora: 2.0e-4
   lr_head: 5.0e-4
   weight_decay: 1.0e-3
-  max_tokens: 2500
-  accumulation_steps: 8     # ~20,000 tokens per optimizer step
+  # 2000 (was 2500): VRAM headroom for crop 288 + 12 attention layers.
+  max_tokens: 2000
+  # Caps B*max(L)^2 per validation batch: distogram tensors grow
+  # quadratically with length, and unbounded 2x1024-res batches spike VRAM
+  # ~3 GiB above the training pool (spilling into shared memory on 16 GB
+  # GPUs). 1.1e6 admits one 1024-res protein or two ~740s per batch.
+  val_pair_budget: 1100000
+  accumulation_steps: 10    # ~20,000 tokens per optimizer step (10 x 2000)
   megabatch_size: 10000
   grad_clip: 1.0
   log_interval: 10
   checkpoint_interval: 100
   checkpoint_path: lora_baseline/checkpoints/lora_esm2.pt
-  valid_interval: 100              # validation (valid-10) every N optimizer steps
-  best_metric: val_total            # val_nll | val_disto | val_3d_local | val_total
+  valid_interval: 250              # 155-protein pool every 100 steps is real
+                                    # throughput loss on a 30k-step run
+  best_metric: val_disto            # val_nll | val_disto | val_3d_local | val_total;
+                                    # NLL saturates and dominates val_total, while
+                                    # the distogram drives the refinement TM gain
   best_checkpoint_path: lora_baseline/checkpoints/lora_esm2_best.pt
-  resume: false
+  resume: true
   amp: true
   # Startup GPU-utilization probe warns below this fraction (saturated GPU
   # floor / training-step wall time on synthetic batches). Calibrated for
@@ -77,21 +131,28 @@ training:
   output_dir: lora_baseline/outputs
 
 refinement:
-  steps: 4                 # tuned: 5 -> 8 (TM 0.343->0.345, clash 0.26->0.25 on
-                           # held-out validation; see outputs/analysis/refinement_tuning.json)
+  steps: 6
   lr: 1.0
   max_iter: 20
   line_search: strong_wolfe
   contact_cutoff: 16.0
-  entropy_cutoff: 4.0      # tuned: admits ~100% of pairs at convergence -- the
-                           # trained distogram is confident everywhere (entropy p50 1.59);
-                           # tighter percentile cutoffs (p50/p75) sharply REDUCED TM
-  logvar_threshold_theta: -1.0  # tuned: freezes 99% of thetas -- correct for this
-                           # sharp head; freeing confident thetas wrecks local geometry
-  logvar_threshold_tau: -2.0    # tuned: freezes 29% of taus at convergence
+  # Admits ~100% of pairs (entropy p50 ~2.1 on the current checkpoint).
+  # Restricting attraction to the confident tail (p25/p50/p75 cutoffs)
+  # starves L-BFGS and sharply reduces TM -- the distogram attraction is
+  # the main refinement gain even when the distogram is noisy.
+  entropy_cutoff: 4.0
+  # STALE: tuned on the 2k-step attn=0 checkpoint (tau -2.0 froze 32%
+  # there; -0.5 freezes more, and the 5k attn=6 checkpoint has sharper
+  # logvars). RE-RUN tune_refinement.py on the new best checkpoint after
+  # training and treat tau in {-0.5, -1.0, -2.0, -3.0} as part of the
+  # grid -- do not trust either the current -0.5 or a blind -3.0.
+  logvar_threshold_theta: -1.0
+  logvar_threshold_tau: -2.0
   clash_cutoff: 3.8
   clash_exclusion: 2
-  clash_weight: 10.0       # tuned: 25 trades TM -0.015 for clash -0.04; keep 10
+  # 25 beats 10 on TM AND clash on the current checkpoint (0.197 vs 0.194,
+  # 0.27 vs 0.32); see outputs/analysis/refinement_tuning.json.
+  clash_weight: 25.0
   early_stop_loss: 0.1
 
 evaluation:
@@ -111,4 +172,8 @@ cache:
   enabled: true
   dir: lora_baseline/cache
   max_len: 1024
-  min_free_gb: 8.0   # checked against the REAL backing store (Windows host under WSL)
+  min_free_gb: 5.0   # checked against the REAL backing store (Windows host under WSL)
+  # Opt-in: re-extract missing/stale splits in-process BEFORE training starts
+  # (loud banner, full-length trunk forward, disk-space margin still enforced).
+  # false = fail fast with the exact rebuild command printed.
+  rebuild_on_mismatch: true
