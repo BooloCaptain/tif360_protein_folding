@@ -89,6 +89,8 @@ class TrainConfig:
     lr_head: float = 5e-4
     weight_decay: float = 1e-4
     max_tokens: int = 2500            # token budget per micro-batch
+    val_pair_budget: int = 1_100_000  # caps B*max(L)^2 per validation batch;
+                                      # bounds the O(B*L^2) distogram tensors
     accumulation_steps: int = 8       # ~20k tokens per optimizer step
     megabatch_size: int = 10000
     grad_clip: float = 1.0
@@ -134,6 +136,12 @@ class CacheConfig:
     dir: str = "lora_baseline/cache"
     max_len: int = 1024              # proteins longer than this are excluded in cached mode
     min_free_gb: float = 8.0        # abort extraction if free space would drop below this
+    # Opt-in: when a cached split is missing or stale (e.g. after changing
+    # lora.num_layers, which moves the frozen-trunk boundary), re-extract it
+    # in-process BEFORE training starts instead of failing fast. The rebuild
+    # is a distinct, loudly-bannerred phase; the disk-space margin above is
+    # still enforced. false = fail with the exact rebuild command.
+    rebuild_on_mismatch: bool = False
 
 
 @dataclass

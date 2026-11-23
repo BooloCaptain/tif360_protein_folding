@@ -61,13 +61,82 @@ def _cache_expected_meta(cfg: Config, trunk_end: int) -> dict:
     }
 
 
+class _CacheRebuild:
+    """Opt-in automatic re-extraction of missing/stale cache splits.
+
+    Built once in main() (backbone + SidechainNet + device + config path are
+    all available there) and passed to the loader builders so
+    `attach_trunk_cache` can rebuild a split in-process -- as a distinct,
+    loudly-bannerred phase BEFORE any training step -- when
+    `cache.rebuild_on_mismatch` is enabled. With the flag off (default) the
+    context is still used to print the exact rebuild command on failure.
+    """
+
+    def __init__(self, backbone, raw, device: torch.device, config_path: str,
+                 max_batch_tokens: int = 16384):
+        self.backbone = backbone
+        self.raw = raw
+        self.device = device
+        self.config_path = config_path
+        self.max_batch_tokens = max_batch_tokens
+
+    def rebuild(self, cfg: Config, split: str, reason: Optional[str] = None) -> None:
+        from .cache_embeddings import extract_split  # lazy: keeps import graph lean
+        why = f" ({reason})" if reason else ""
+        print(f"[CACHE] split '{split}': cache is missing or stale{why} and "
+              f"cache.rebuild_on_mismatch is enabled -> re-extracting NOW, "
+              f"BEFORE training starts. This runs the frozen trunk on the "
+              f"FULL uncropped split (disk-space margin still enforced) and "
+              f"may take a long time. Batches are attention-footprint "
+              f"budgeted so the extraction cannot overflow VRAM on top of "
+              f"the resident training model.")
+        if self.device.type == "cuda":
+            # The training-start GPU probe ran just before this and its
+            # cached allocator segments are dead weight for extraction's
+            # much larger transients -- drop them so the rebuild starts from
+            # the real free-VRAM floor (extract_split re-checks and reports).
+            torch.cuda.empty_cache()
+        extract_split(self.backbone, cfg, self.raw, split, self.device,
+                      self.max_batch_tokens)
+        if self.device.type == "cuda":
+            # Extraction's large transient blocks are likewise useless to the
+            # training loop -- hand the allocator back a clean, small floor.
+            torch.cuda.empty_cache()
+        print(f"[CACHE] split '{split}': rebuild complete.")
+
+
 def attach_trunk_cache(ds: ProteinDataset, cfg: Config, split: str,
-                        trunk_end: int) -> None:
-    """Verify and attach the trunk cache to an already-filtered dataset."""
+                        trunk_end: int,
+                        rebuild: Optional[_CacheRebuild] = None) -> None:
+    """Verify and attach the trunk cache to an already-filtered dataset.
+
+    On a missing or stale cache this raises SystemExit carrying the exact
+    rebuild command. If `rebuild` is provided and cfg.cache.rebuild_on_mismatch
+    is true, the split is re-extracted in-process first (a distinct phase
+    before training) and the fresh cache is attached instead of failing.
+    """
     sequences = [ds.sequence(i) for i in range(len(ds))]
-    reader = TrunkCacheReader(cfg.cache.dir, split,
-                              expected=_cache_expected_meta(cfg, trunk_end),
-                              sequences=sequences)
+    expected = _cache_expected_meta(cfg, trunk_end)
+    try:
+        reader = TrunkCacheReader(cfg.cache.dir, split, expected=expected,
+                                  sequences=sequences)
+    except (FileNotFoundError, ValueError) as exc:
+        if rebuild is None or not cfg.cache.rebuild_on_mismatch:
+            config_path = rebuild.config_path if rebuild is not None else "<config.yaml>"
+            raise SystemExit(
+                f"{exc}\n"
+                f"Rebuild the cache with:\n"
+                f"  python -m lora_baseline.cache_embeddings --config "
+                f"{config_path} --overwrite --splits {split}\n"
+                f"(or set cache.rebuild_on_mismatch: true in the config to "
+                f"rebuild automatically before training starts)"
+            )
+        # Surface WHY the cache was rejected -- the rebuild overwrites the
+        # evidence, so without this the trigger is undiagnosable afterwards.
+        rebuild.rebuild(cfg, split, reason=str(exc).splitlines()[0])
+        # Must succeed against the freshly written cache.
+        reader = TrunkCacheReader(cfg.cache.dir, split, expected=expected,
+                                  sequences=sequences)
     ds.trunk_cache = reader
     skipped = int(reader.meta.get("skipped_long", 0))
     print(f"[CACHE] split '{split}': using cached trunk features for {len(ds)} "
@@ -76,7 +145,8 @@ def attach_trunk_cache(ds: ProteinDataset, cfg: Config, split: str,
           f"in this training set).")
 
 
-def build_train_loader(cfg: Config, raw, trunk_end: int) -> DataLoader:
+def build_train_loader(cfg: Config, raw, trunk_end: int,
+                       rebuild: Optional[_CacheRebuild] = None) -> DataLoader:
     split_data = raw[cfg.data.train_split]
     if hasattr(split_data, "dataset"):  # DataLoader -> SCNDataset
         split_data = split_data.dataset
@@ -92,7 +162,8 @@ def build_train_loader(cfg: Config, raw, trunk_end: int) -> DataLoader:
     if cache_on:
         # LOUD: cached mode trains on a length-filtered subset. Live mode has
         # no train length filter, so this is a (small) semantics change.
-        attach_trunk_cache(ds, cfg, cfg.data.train_split, trunk_end)
+        attach_trunk_cache(ds, cfg, cfg.data.train_split, trunk_end,
+                            rebuild=rebuild)
     # Budget micro-batches by the POST-CROP length (train items are cropped
     # to crop_len), not the raw record length -- otherwise proteins with long
     # uncropped sequences consume token budget they never use, shrinking
@@ -106,24 +177,37 @@ def build_train_loader(cfg: Config, raw, trunk_end: int) -> DataLoader:
                       num_workers=2, persistent_workers=True, pin_memory=True)
 
 
-def _pack_batches(lengths, max_tokens: int) -> list:
-    """Finite length-sorted token-budget batching (for validation passes)."""
+def _pack_batches(lengths, max_tokens: int,
+                  pair_budget: Optional[int] = None) -> list:
+    """Finite length-sorted token-budget batching (for validation passes).
+
+    `pair_budget` additionally caps B * max(L)^2 per batch: the distogram
+    tensors grow quadratically with chain length, so a token budget alone
+    admits batches (e.g. two 1024-res proteins) whose [B, L, L, bins]
+    tensors spike VRAM far above any training microbatch and spill into
+    shared memory on 16 GB GPUs.
+    """
     order = sorted(range(len(lengths)), key=lambda i: lengths[i])
     batches, current, current_max = [], [], 0
     for idx in order:
         length = lengths[idx]
-        if current and max(current_max, length) * (len(current) + 1) > max_tokens:
+        next_max = max(current_max, length)
+        over_tokens = current and next_max * (len(current) + 1) > max_tokens
+        over_pairs = (pair_budget is not None and current
+                      and (len(current) + 1) * next_max ** 2 > pair_budget)
+        if over_tokens or over_pairs:
             batches.append(current)
             current, current_max = [idx], length
         else:
             current.append(idx)
-            current_max = max(current_max, length)
+            current_max = next_max
     if current:
         batches.append(current)
     return batches
 
 
-def build_val_loader(cfg: Config, raw, splits: List[str], trunk_end: int) -> DataLoader:
+def build_val_loader(cfg: Config, raw, splits: List[str], trunk_end: int,
+                     rebuild: Optional[_CacheRebuild] = None) -> DataLoader:
     """Held-out validation pool (never cropped, length-filtered, finite).
 
     `splits` may contain several SidechainNet splits (e.g. valid-10..valid-50)
@@ -144,12 +228,14 @@ def build_val_loader(cfg: Config, raw, splits: List[str], trunk_end: int) -> Dat
             filter_max_len=cfg.cache.max_len if cfg.cache.enabled else cfg.data.val_max_len,
         ))
         if cfg.cache.enabled:
-            attach_trunk_cache(datasets[-1], cfg, split, trunk_end)
+            attach_trunk_cache(datasets[-1], cfg, split, trunk_end,
+                                rebuild=rebuild)
     ds = ConcatDataset(datasets) if len(datasets) > 1 else datasets[0]
     lengths = []
     for d in datasets:
         lengths.extend(d.get_length(i) for i in range(len(d)))
-    batches = _pack_batches(lengths, cfg.training.max_tokens)
+    batches = _pack_batches(lengths, cfg.training.max_tokens,
+                            pair_budget=cfg.training.val_pair_budget)
     return DataLoader(ds, batch_sampler=batches, collate_fn=collate_fn,
                       num_workers=0, pin_memory=False)
 
@@ -346,6 +432,12 @@ def run_validation(model, val_loader, cfg: Config, device: torch.device) -> dict
     """
     was_training = model.training
     model.eval()
+    # Release the fragmented training pool first: validation's long-chain
+    # blocks cannot fit in the small crop-shaped segments, and stacking them
+    # on top of the training reservation is what spills VRAM into shared
+    # memory (and stalls the pipeline) on 16 GB GPUs.
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     totals = {"nll": 0.0, "disto": 0.0, "3d_local": 0.0, "total": 0.0}
     total_weight = 0.0
     for batch in val_loader:
@@ -403,13 +495,15 @@ def main(argv: Optional[list] = None) -> None:
     print("[INFO] Loading SidechainNet (CASP12, 30% thinning)...")
     raw = load_sidechainnet(cfg)
     trunk_end = int(model.backbone.trunk_end)
-    loader = build_train_loader(cfg, raw, trunk_end)
+    rebuild = _CacheRebuild(model.backbone, raw, device, args.config)
+    loader = build_train_loader(cfg, raw, trunk_end, rebuild=rebuild)
 
     val_loader = None
     val_splits: List[str] = []
     if cfg.training.valid_interval > 0:
         val_splits = cfg.data.validation_splits
-        val_loader = build_val_loader(cfg, raw, val_splits, trunk_end)
+        val_loader = build_val_loader(cfg, raw, val_splits, trunk_end,
+                                       rebuild=rebuild)
         print(f"[INFO] Validation every {cfg.training.valid_interval} steps on "
               f"'{'+'.join(val_splits)}'; this same pool drives best-model "
               f"selection on {cfg.training.best_metric}")

@@ -206,7 +206,9 @@ class TrunkCacheReader:
         if mismatches:
             raise ValueError(
                 f"Trunk cache '{self.meta_path}' does not match the current "
-                f"configuration:\n  - " + "\n  - ".join(mismatches)
+                f"configuration:\n  - " + "\n  - ".join(mismatches) +
+                f"\nRe-extract with: python -m lora_baseline.cache_embeddings "
+                f"--config <config.yaml> --overwrite --splits {self.split}"
             )
 
         self.offsets: List[int] = self.meta["offsets"]
