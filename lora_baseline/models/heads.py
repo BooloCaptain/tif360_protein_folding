@@ -1,7 +1,7 @@
 """Output heads: Gaussian geometry (1D track) and distogram (2D track).
 
-pred_1d layout (identical to the legacy benchmark):
-  [0:2] mu_theta   (L2-normalized unit vector: sin/cos of the bond angle)
+pred_1d layout:
+  [0:2] mu_theta   (sin via softplus, cos raw; L2-normalized unit vector)
   [2:3] log var(theta)
   [3:5] mu_tau     (L2-normalized unit vector: sin/cos of the pseudo-torsion)
   [5:6] log var(tau)
@@ -19,17 +19,25 @@ import torch.nn.functional as F
 
 
 def init_gaussian_geometry_bias(out_layer: nn.Linear) -> None:
-    """Physical priors: unit-ish angles, var 1.0, mean C-alpha spacing 3.77 A.
+    """Physical priors: bond angle ~105 deg, var 1.0, mean C-alpha spacing 3.77 A.
 
-    The bias mirrors the legacy convention exactly. The weights get a tiny
-    (1e-3) noise instead of exact zeros: the legacy model routed gradients
-    around its zero-initialized output layer via the SpatialAttentionPooler,
-    which this baseline removes -- with exact zeros, no geometry/3D gradient
-    could reach the backbone at step 0. The noise keeps initial predictions
-    at the physical priors while opening the gradient path from all losses.
+    The theta bias is the PRE-softplus activation: softplus(b) = sin(105 deg),
+    so the head starts inside the physical C-alpha bond-angle basin
+    (~75-150 deg) rather than on the sin = 0 crease. The weights get a tiny
+    (1e-3) noise instead of exact zeros so that geometry/3D gradients reach
+    the LoRA backbone at step 0.
     """
+    theta0 = math.radians(105.0)
+    sin_bias = math.log(math.expm1(math.sin(theta0)))  # inverse softplus
     nn.init.normal_(out_layer.weight, mean=0.0, std=1e-3)
-    out_layer.bias.data = torch.tensor([0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 3.77, 0.0])
+    out_layer.bias.data = torch.tensor([
+        sin_bias, math.cos(theta0),   # mu_theta: sin (softplus pre-act), cos
+        0.0,                          # log var(theta)
+        0.0, 1.0,                     # mu_tau: sin, cos
+        0.0,                          # log var(tau)
+        3.77,                         # mu_d (softplus pre-act)
+        0.0,                          # log var(d)
+    ])
 
 
 class GaussianGeometryHead(nn.Module):
@@ -58,7 +66,19 @@ class GaussianGeometryHead(nn.Module):
         # propagation.
         with torch.autocast(device_type=out.device.type, enabled=False):
             out = out.float()
-            mu_theta = F.normalize(out[..., 0:2], p=2, dim=-1)
+            # Bond angles live in [0, pi]: sin(theta) is parameterized as
+            # softplus(raw) (smooth, strictly monotonic, always >= 0) to
+            # match the target convention. The NeRF is invariant to the
+            # sin sign (a pure gauge of the local frame -- identical
+            # distance matrix and chirality either way), so this changes no
+            # geometry; it pins the gauge so the NLL, the learned
+            # log-variances, and the refinement freeze thresholds all share
+            # one convention instead of leaving a coin-flip basin to
+            # training dynamics.
+            sin_theta = F.softplus(out[..., 0:1])
+            mu_theta = F.normalize(
+                torch.cat([sin_theta, out[..., 1:2]], dim=-1), p=2, dim=-1
+            )
             mu_tau = F.normalize(out[..., 3:5], p=2, dim=-1)
             mu_d = F.softplus(out[..., 6:7])
             return torch.cat(

@@ -33,7 +33,7 @@ class ModelConfig:
     disto_min: float = 2.0
     disto_max: float = 22.0
     geom_hidden: int = 128           # Gaussian geometry head hidden width
-    attn_extract_layers: int = 6      # ESM-2 layers whose attention maps feed the 2D track
+    attn_extract_layers: int = 6      # ESM-2 layers whose attention maps feed the 2D track (0 = off)
     rel_pos_clamp: int = 32           # clamped relative positional offsets (+/-)
     gradient_checkpointing: bool = False
 

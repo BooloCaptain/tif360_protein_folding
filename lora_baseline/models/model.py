@@ -8,7 +8,9 @@ Architecture (per the baseline specification):
   3. 2D track: reps -> h_left/h_right (d_pair) ->
         z_ij = h_i^left + h_j^right + (h_i^left * h_j^right) / sqrt(d_pair)
      plus LayerNorm(Linear(attn maps)) and clamped relative position embeddings,
-     then a GELU MLP distogram head with symmetrized logits.
+     then a GELU MLP distogram head with symmetrized logits. With
+     attn_extract_layers == 0 the attention term is omitted entirely and the
+     pair track is the outer-product features + relative positions only.
 
 Note: the legacy model REPLACED the outer-product pair track with the projected
 attention maps; this baseline ADDS them, per the specification.
@@ -40,10 +42,17 @@ class LoRAESM2FoldingModel(nn.Module):
         # 2D pair track.
         self.pair_proj_left = nn.Linear(ESM2_650M_DIM, d_pair)
         self.pair_proj_right = nn.Linear(ESM2_650M_DIM, d_pair)
-        self.attn_map_proj = nn.Linear(
-            cfg.model.attn_extract_layers * ESM2_650M_HEADS, d_pair, bias=False
-        )
-        self.attn_norm = nn.LayerNorm(d_pair)
+        # Attention-map projection: only exists when attention maps are
+        # extracted (attn_extract_layers > 0). With 0 extracted layers the
+        # distogram track runs on the outer-product pair features + relative
+        # position embeddings alone (no ESM-2 attention term).
+        self.attn_channels = cfg.model.attn_extract_layers * ESM2_650M_HEADS
+        if self.attn_channels > 0:
+            self.attn_map_proj = nn.Linear(self.attn_channels, d_pair, bias=False)
+            self.attn_norm = nn.LayerNorm(d_pair)
+        else:
+            self.attn_map_proj = None
+            self.attn_norm = None
         self.rel_pos_emb = nn.Embedding(2 * cfg.model.rel_pos_clamp + 1, d_pair)
         nn.init.normal_(self.rel_pos_emb.weight, mean=0.0, std=0.02)
         self.pair_norm = nn.LayerNorm(d_pair)
@@ -83,8 +92,9 @@ class LoRAESM2FoldingModel(nn.Module):
         pair = left.unsqueeze(2) + right.unsqueeze(1)
         pair = pair + (left.unsqueeze(2) * right.unsqueeze(1)) / math.sqrt(self.d_pair)
 
-        attn_sym = (attn + attn.transpose(1, 2)) / 2.0
-        pair = pair + self.attn_norm(self.attn_map_proj(attn_sym))
+        if self.attn_map_proj is not None:
+            attn_sym = (attn + attn.transpose(1, 2)) / 2.0
+            pair = pair + self.attn_norm(self.attn_map_proj(attn_sym))
 
         positions = torch.arange(L, device=reps.device)
         offsets = torch.clamp(
@@ -115,6 +125,7 @@ class LoRAESM2FoldingModel(nn.Module):
             self.attn_norm, self.rel_pos_emb, self.pair_norm, self.disto_head,
             self.geometry_head,
         ]
+        head_modules = [m for m in head_modules if m is not None]
         seen = set()
         params = []
         for m in head_modules:

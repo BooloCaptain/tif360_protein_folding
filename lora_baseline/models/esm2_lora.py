@@ -45,6 +45,12 @@ class ESM2LoRABackbone(nn.Module):
         self.num_layers = ESM2_650M_LAYERS
         self.extract_layers = int(model_cfg.attn_extract_layers)
 
+        if self.extract_layers < 0 or self.extract_layers > self.num_layers:
+            raise ValueError(
+                f"model.attn_extract_layers must be in [0, {self.num_layers}], "
+                f"got {self.extract_layers}"
+            )
+
         if lora_cfg.num_layers <= 0 or lora_cfg.num_layers > self.num_layers:
             raise ValueError(
                 f"lora.num_layers must be in [1, {self.num_layers}], got {lora_cfg.num_layers}"
@@ -225,6 +231,13 @@ class ESM2LoRABackbone(nn.Module):
         # --- final layer norm (identical to ESM2.forward) ----------------------
         x = esm.emb_layer_norm_after(x)
         reps = x.transpose(0, 1)[:, 1: T - 1, :]
+
+        if not attn_weights:
+            # attn_extract_layers == 0: no attention maps were retained. Keep
+            # the uniform [B, L, L, 0] return interface so callers need no
+            # special case (the model skips the attention term entirely).
+            attn = reps.new_zeros(reps.shape[0], reps.shape[1], reps.shape[1], 0)
+            return reps, attn
 
         # attentions: [B, n_ext, H, T, T] -> zero pad rows/cols, strip bos/eos.
         attentions = torch.stack(attn_weights, 1)
