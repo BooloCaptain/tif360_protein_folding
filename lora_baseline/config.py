@@ -70,10 +70,12 @@ class LossConfig:
     lambda_3d: float = 1.0
     logvar_clamp: float = 4.0         # log-variances clamped to +/- this value
     disto_label_smoothing: float = 0.05
-    disto_contact_threshold: float = 8.0   # pairs closer than this get 2x CE weight
+    disto_contact_threshold: float = 8.0   # pairs closer than this get contact_weight x CE
+    disto_contact_weight: float = 1.0     # 1.0 = calibrated probabilities; values above
+                                         # 1.0 inflate predicted contact odds
     disto_seq_weight_scale: float = 4.0    # long-range pair upweighting scale
     disto_seq_weight_ref: float = 100.0    # separation (in residues) at full weight
-    window_3d: int = 16               # sliding-window dRMSD half-width
+    window_3d: int = 16               # sliding-window dRMSD max sequence separation
 
 
 @dataclass

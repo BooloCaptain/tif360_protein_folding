@@ -1,11 +1,12 @@
 """SidechainNet dataset with coarse-grained C-alpha target extraction.
 
-Conventions (verified against the legacy benchmark):
+Conventions:
   * Tokens use the ESM-2 alphabet indices (A=5 .. C=23, X=24); 1 is <pad>.
   * `angles`  : (L, 4) = (sin(theta), cos(theta), sin(tau), cos(tau)).
   * `distances`: (L,) with distances[i] = |CA_i - CA_{i-1}|, dead zones backfilled.
-  * `mask_1d` : cascading NeRF mask -- a missing residue zeroes itself and the
-    next three residues (their geometry depends on the gap).
+  * `mask_1d` : cascading NeRF mask -- a missing, non-finite-coordinate, or
+    chain-break residue zeroes itself and the next three residues (their
+    geometry depends on the gap).
   * Train split: random sliding-window crop to `crop_len`; eval splits: full length.
 """
 
@@ -302,12 +303,24 @@ class ProteinDataset(Dataset):
 
         angles, distances = ca_to_internal_targets(coords)
 
+        # Data-quality guard: records can mark residues present while their
+        # coords are non-finite, and "resolved" segments can be separated by
+        # physically impossible CA-CA jumps (chain breaks). Treat both as
+        # missing residues so no corrupt target is ever supervised.
+        finite_coords = np.isfinite(coords).all(axis=-1)
+        raw_mask_cropped = raw_mask_cropped * finite_coords.astype(np.float32)
+        bad_target = (~np.isfinite(distances)
+                       | (distances > 4.5) | (distances < 2.0))
+
         # Cascading NeRF mask: geometry of the 3 residues after a gap is invalid.
         mask_1d = raw_mask_cropped.copy()
-        gap_indices = np.where(raw_mask_cropped == 0)[0]
+        gap_indices = np.where((raw_mask_cropped == 0) | bad_target)[0]
         for i in gap_indices:
             for j in range(i, min(i + 4, len(mask_1d))):
                 mask_1d[j] = 0.0
+        # Final guard: never supervise a residue whose angle/distance target
+        # is non-finite (e.g. N-terminal dead-zone backfill through a gap).
+        mask_1d[bad_target | ~np.isfinite(angles).all(axis=-1)] = 0.0
         mask_3d = raw_mask_cropped.copy()
 
         item = {

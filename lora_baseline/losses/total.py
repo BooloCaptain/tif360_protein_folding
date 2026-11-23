@@ -13,7 +13,6 @@ from __future__ import annotations
 import torch
 
 from ..config import Config
-from ..models.nerf import angles_to_coords
 from .distogram import distogram_cross_entropy
 from .drmsd import sliding_window_drmsd
 from .geometry import gaussian_nll_loss
@@ -59,6 +58,7 @@ def compute_losses(model, batch: dict, cfg: Config, device: torch.device) -> dic
             dist_min=cfg.model.disto_min, dist_max=cfg.model.disto_max,
             label_smoothing=loss_cfg.disto_label_smoothing,
             contact_threshold=loss_cfg.disto_contact_threshold,
+            contact_weight=loss_cfg.disto_contact_weight,
             seq_weight_scale=loss_cfg.disto_seq_weight_scale,
             seq_weight_ref=loss_cfg.disto_seq_weight_ref,
         )

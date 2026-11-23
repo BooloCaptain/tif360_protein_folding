@@ -1,8 +1,17 @@
 """Distogram cross-entropy over 64 distance bins (2-22 A).
 
-Exact legacy weighting: label smoothing 0.05; sequence-separation weight
-1 + scale * clamp(sep / ref, 0, 1); contacts (< threshold A) weighted 2x;
-per-protein mean then batch mean so long proteins do not dominate.
+Per-pair CE, averaged as a seq-weighted mean: label smoothing 0.05;
+sequence-separation weight 1 + scale * clamp(sep / ref, 0, 1); optional
+contact upweight (contact_weight on pairs closer than contact_threshold);
+the i == j diagonal is excluded (self-distances carry no information).
+Per-protein mean then batch mean, with the seq weights in the denominator
+so the loss reads in true nats and stays length-invariant.
+
+contact_weight is a target-dependent CE weight: it shifts the learned
+optimum to q*(b|s) ~ w(b) * p_true(b|s), so any value above 1.0 inflates
+the predicted odds of contact bins. Keep 1.0 when the distogram is
+consumed as calibrated probabilities (refinement entropy cutoffs, soft
+contact potentials).
 """
 
 from __future__ import annotations
@@ -20,6 +29,7 @@ def distogram_cross_entropy(
     dist_max: float = 22.0,
     label_smoothing: float = 0.05,
     contact_threshold: float = 8.0,
+    contact_weight: float = 1.0,
     seq_weight_scale: float = 4.0,
     seq_weight_ref: float = 100.0,
 ) -> torch.Tensor:
@@ -33,18 +43,17 @@ def distogram_cross_entropy(
     target_bins = torch.floor((target_pdists - dist_min) / (dist_max - dist_min) * num_bins).long()
     target_bins = torch.clamp(target_bins, min=0, max=num_bins - 1)
 
-    mask_2d = mask_1d.unsqueeze(-1) * mask_1d.unsqueeze(-2)
-    target_bins_masked = target_bins.clone()
-    target_bins_masked[mask_2d == 0] = -100  # ignore index
+    seq_idx = torch.arange(L, device=device)
+    seq_sep = torch.abs(seq_idx.unsqueeze(0) - seq_idx.unsqueeze(1))
+    seq_weight = 1.0 + seq_weight_scale * torch.clamp(
+        seq_sep.float() / seq_weight_ref, 0.0, 1.0
+    )
 
-    # NOTE: the historical degenerate-input guard
-    #   `if (target_bins_masked == -100).all(): return torch.tensor(0.0, ...)`
-    # was removed: branching on a GPU tensor is a full device sync every
-    # microbatch. The unguarded path is semantically equivalent for the
-    # all-masked case: F.cross_entropy(ignore_index=-100, reduction='none')
-    # yields exact zeros, the per-protein denominators below are clamped to
-    # 1.0, so the loss is exactly 0.0 and its gradient contribution is exactly
-    # zero -- identical to the leaf-tensor the guard used to return.
+    # Pair validity: both residues present AND i != j (the diagonal carries
+    # no structural information).
+    pair_valid = (mask_1d.unsqueeze(-1) * mask_1d.unsqueeze(-2)).bool() & (seq_sep > 0)
+    target_bins_masked = target_bins.clone()
+    target_bins_masked[~pair_valid] = -100  # ignore index
 
     raw_loss = F.cross_entropy(
         disto_logits.float().permute(0, 3, 1, 2),
@@ -54,16 +63,17 @@ def distogram_cross_entropy(
         label_smoothing=label_smoothing,
     )
 
-    seq_idx = torch.arange(L, device=device)
-    seq_sep = torch.abs(seq_idx.unsqueeze(0) - seq_idx.unsqueeze(1)).float().unsqueeze(0)
-    seq_weight = 1.0 + seq_weight_scale * torch.clamp(seq_sep / seq_weight_ref, 0.0, 1.0)
-
     is_contact = target_pdists < contact_threshold
-    class_weight = torch.where(is_contact, 2.0, 1.0)
+    class_weight = torch.where(
+        is_contact, torch.full_like(target_pdists, contact_weight),
+        torch.ones_like(target_pdists),
+    )
 
     weighted = raw_loss * seq_weight * class_weight
 
-    # Batch-safe averaging: per-protein mean, then mean over the batch.
-    valid = (target_bins_masked != -100).float()
-    per_protein = (weighted * valid).sum(dim=(1, 2)) / valid.sum(dim=(1, 2)).clamp(min=1.0)
+    # Per-protein seq-weighted mean, then batch mean: the loss reads in true
+    # nats and long proteins (mean seq weight up to ~4.6x) cannot dominate.
+    valid = pair_valid.float()
+    denom = (seq_weight * valid).sum(dim=(1, 2)).clamp(min=1.0)
+    per_protein = (weighted * valid).sum(dim=(1, 2)) / denom
     return per_protein.mean()

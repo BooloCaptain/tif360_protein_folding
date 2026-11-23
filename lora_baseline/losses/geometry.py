@@ -1,7 +1,14 @@
 """Gaussian NLL on (sin, cos) unit vectors and scalar distances, plus the
-bounded "compass" angular MSE that prevents 180-degree chiral traps.
+bounded "compass" angular MSE that blocks the variance-inflation escape
+hatch: the NLL alone is minimized by claiming high variance, which shrinks
+the gradient on mu by exp(-logvar); the compass keeps a direct, bounded
+pull on the mean direction.
 
-Exact legacy formulation:
+For unit vectors, MSE = 1 - cos(delta), so the compass adds lambda_mse to
+the mu-gradient weight without moving the optimal mean direction or the
+logvar stationary point (logvar* = log E[1 - cos(delta)]).
+
+Formulation:
     NLL      = 0.5 * exp(-logvar) * MSE + 0.5 * logvar,  logvar clamped to +/- 4
     compass  = masked mean of (MSE_theta + MSE_tau) on the raw unit vectors
     geometry = NLL + lambda_mse * compass        (lambda_mse = 0.1)
