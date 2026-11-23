@@ -1,11 +1,12 @@
 """Confidence-masked L-BFGS torsion refinement (decoupled, inference-only).
 
-Exact legacy defaults: optimize (mu_theta, mu_tau) with mu_d frozen; residues
-with log var(theta) < -1.0 / log var(tau) < -2.0 are rigid; attractive pairs
-from the distogram expectation filtered by distance < 16.0 A and entropy < 4.0;
-objective = MSE(attracted distances) + 10.0 * softened steric (ReLU(3.8 - d)^2,
-excluding |i - j| <= 2); L-BFGS lr 1.0, max_iter 20, strong Wolfe, 5 outer
-steps, early stop when total loss < 0.1.
+Optimize (mu_theta, mu_tau) with mu_d frozen; residues with
+log var(theta) < -1.0 / log var(tau) < -2.0 are rigid; attractive pairs
+from the distogram expectation filtered by distance < 16.0 A and
+entropy < 4.0; objective = MSE(attracted distances) + 10.0 * softened
+steric (ReLU(3.8 - d)^2, excluding |i - j| <= 2); L-BFGS lr 1.0,
+max_iter 20, strong Wolfe, outer steps with early stop when the total
+loss drops below 0.1.
 """
 
 from __future__ import annotations
