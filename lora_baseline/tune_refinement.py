@@ -46,7 +46,8 @@ from .train import build_val_loader, load_sidechainnet, resolve_device
 def collect_cache(model, cfg: Config, device: torch.device, n_proteins: int) -> List[dict]:
     """One forward pass over the validation pool; keep per-protein outputs."""
     raw = load_sidechainnet(cfg)
-    loader = build_val_loader(cfg, raw, cfg.data.validation_splits)
+    loader = build_val_loader(cfg, raw, cfg.data.validation_splits,
+                              int(model.backbone.trunk_end))
 
     cache = []
     use_amp = bool(cfg.training.amp) and device.type == "cuda"
@@ -72,16 +73,20 @@ def collect_cache(model, cfg: Config, device: torch.device, n_proteins: int) -> 
                 if torch.isnan(true_coords[valid]).any():
                     continue
                 cache.append({
+                    # The whole cache lives on the CPU (it is the tuner's
+                    # memory bottleneck, [L, L] tensors above all); run_config
+                    # and base_metrics move tensors to the GPU per protein so
+                    # the coordinate search never pins O(n * L^2) VRAM.
                     "pred_means": torch.cat(
                         [pred_1d[b, :L, 0:2], pred_1d[b, :L, 3:5], pred_1d[b, :L, 6:7]],
                         dim=-1,
-                    ),
-                    "logvar_theta": pred_1d[b, :L, 2],
-                    "logvar_tau": pred_1d[b, :L, 5],
-                    "expected_dists": expected_dists[b, :L, :L],
-                    "entropy": entropy[b, :L, :L],
-                    "true_coords": true_coords,
-                    "valid": valid,
+                    ).cpu(),
+                    "logvar_theta": pred_1d[b, :L, 2].cpu(),
+                    "logvar_tau": pred_1d[b, :L, 5].cpu(),
+                    "expected_dists": expected_dists[b, :L, :L].cpu(),
+                    "entropy": entropy[b, :L, :L].cpu(),
+                    "true_coords": true_coords.cpu(),
+                    "valid": valid.cpu(),
                     "valid_len": int(valid.sum()),
                 })
 
@@ -95,7 +100,7 @@ def collect_cache(model, cfg: Config, device: torch.device, n_proteins: int) -> 
 
 def _metrics_for(coords: torch.Tensor, item: dict) -> Dict[str, float]:
     valid = item["valid"]
-    pred = coords[valid].cpu().numpy()
+    pred = coords[valid.to(coords.device)].cpu().numpy()
     true = item["true_coords"][valid].cpu().numpy()
     aligned = kabsch_align(true, pred)
     return {
@@ -106,20 +111,23 @@ def _metrics_for(coords: torch.Tensor, item: dict) -> Dict[str, float]:
     }
 
 
-def base_metrics(cache: List[dict]) -> Dict[str, float]:
+def base_metrics(cache: List[dict], device: torch.device) -> Dict[str, float]:
     """Unrefined (NeRF-only) reference metrics."""
-    per = [_metrics_for(angles_to_coords(item["pred_means"].unsqueeze(0))[0], item)
-           for item in cache]
+    per = [_metrics_for(
+        angles_to_coords(item["pred_means"].to(device).unsqueeze(0))[0], item)
+        for item in cache]
     return {k: float(np.mean([m[k] for m in per])) for k in per[0]}
 
 
-def run_config(cache: List[dict], ref_cfg, cfg: Config) -> Dict[str, float]:
+def run_config(cache: List[dict], ref_cfg, cfg: Config,
+              device: torch.device) -> Dict[str, float]:
     """Refine every cached protein under `ref_cfg`; return mean metrics."""
     per = []
     for item in cache:
         refined = refine_structure(
-            item["pred_means"], item["expected_dists"],
-            item["logvar_theta"], item["logvar_tau"], item["entropy"],
+            item["pred_means"].to(device), item["expected_dists"].to(device),
+            item["logvar_theta"].to(device), item["logvar_tau"].to(device),
+            item["entropy"].to(device),
             ref_cfg, cfg.model.disto_min, cfg.model.disto_max,
         )
         coords = angles_to_coords(refined.unsqueeze(0))[0]
@@ -182,12 +190,12 @@ def main(argv: Optional[list] = None) -> None:
           f"p50={pct(lv_tau, 50):+.2f} p95={pct(lv_tau, 95):+.2f}")
     print(f"  entropy:      p25={heur['entropy_p25']:.2f} p50={heur['entropy_p50']:.2f} "
           f"p75={heur['entropy_p75']:.2f}")
-    print(f"  Legacy thresholds would freeze theta: "
+    print(f"  Current defaults freeze theta: "
           f"{100 * (lv_theta < -1.0).mean():.1f}%, tau: "
           f"{100 * (lv_tau < -2.0).mean():.1f}%; entropy<4 admits "
           f"{100 * (ent < 4.0).mean():.1f}% of pairs.")
 
-    base = base_metrics(cache)
+    base = base_metrics(cache, device)
     print(f"\n[TUNE] Base (unrefined) reference: TM {base['tm']:.3f} | "
           f"GDT {base['gdt']:.3f} | RMSD {base['rmsd']:.1f} A | "
           f"clash {base['clash']:.2f}")
@@ -198,7 +206,7 @@ def main(argv: Optional[list] = None) -> None:
     def try_config(name: str, **overrides):
         ref_cfg = dataclasses.replace(cfg.refinement, **overrides)
         t = time.time()
-        m = run_config(cache, ref_cfg, cfg)
+        m = run_config(cache, ref_cfg, cfg, device)
         s = _score(m, args.clash_guard)
         results.append({"name": name, "overrides": overrides, "metrics": m, "score": s})
         print(f"  {name:<28} TM {m['tm']:.3f} | GDT {m['gdt']:.3f} | "
@@ -207,7 +215,7 @@ def main(argv: Optional[list] = None) -> None:
         return m
 
     print("\n[TUNE] === Stage 2a: freeze thresholds + entropy cutoff ===")
-    try_config("legacy (current defaults)")
+    try_config("current defaults")
     try_config("heuristic (p30/p30/ent-p50)",
                logvar_threshold_theta=heur["theta_p30"],
                logvar_threshold_tau=heur["tau_p30"],
@@ -224,7 +232,7 @@ def main(argv: Optional[list] = None) -> None:
     try_config("entropy p75", logvar_threshold_theta=heur["theta_p30"],
                logvar_threshold_tau=heur["tau_p30"],
                entropy_cutoff=heur["entropy_p75"])
-    try_config("theta freeze-all (legacy -1.0)",
+    try_config("theta freeze-all (-1.0)",
                logvar_threshold_theta=-1.0,
                logvar_threshold_tau=heur["tau_p30"],
                entropy_cutoff=heur["entropy_p50"])
@@ -245,7 +253,7 @@ def main(argv: Optional[list] = None) -> None:
     print(f"  overrides: {json.dumps(best['overrides'], indent=2)}")
     print(f"  metrics:   TM {best['metrics']['tm']:.3f} | GDT {best['metrics']['gdt']:.3f} | "
           f"RMSD {best['metrics']['rmsd']:.1f} A | clash {best['metrics']['clash']:.2f}")
-    print(f"  vs legacy: TM {results[0]['metrics']['tm']:.3f} | "
+    print(f"  vs current defaults: TM {results[0]['metrics']['tm']:.3f} | "
           f"clash {results[0]['metrics']['clash']:.2f}")
     print("=" * 70)
 
