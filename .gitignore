@@ -19,3 +19,6 @@ sidechainnet_data/
 *.html
 
 cache/
+
+# Runtime logs
+logs/
