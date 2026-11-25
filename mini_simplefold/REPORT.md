@@ -1,3 +1,30 @@
+x_t [B, L, 3] (fp32)                    esm_tokens [B, L, d] (projected once per protein)
+     │                                       │
+     ├──► GlobalAnchorSO3Encoder ────────────┼──► inv_tokens [B, L, d]  (and anchor_unit[:, 0])
+     ├──► Chiral1DEncoder ───────────────────┼──► chiral_1d  [B, L, d]
+     │                                       ▼
+     │                                 tokens = esm_tokens + inv_tokens + chiral_1d   [B, L, d]
+     │                                       │
+     └──► PairBiasEncoder ◄── anchor_unit[:, 0]
+               │                             │
+               ▼                             ▼
+      attn_bias [B, H, L, L] ──────► ┌───────────────────────────┐
+      (computed ONCE, shared         │  DiTBlock × 8 (or × 12)   │ ◄── t_emb (AdaLN-Zero)
+       across all layers)            │  • QK-Norm + 1D RoPE      │ ◄── cos, sin (1D RoPE)
+                                     │  • SDPA + attn_bias       │
+                                     │  • SwiGLU FFN             │
+                                     └───────────────────────────┘
+                                             │
+                                             ▼
+                                     AdaLN-out → latents h [B, L, d]  (strictly SO(3)-invariant)
+                                             │
+                                             ▼
+                                     SO3VelocityHead(h, x_t)  (fp32)
+                                             │
+                                             ▼
+                                     velocity v_θ [B, L, 3]   (strictly SO(3)-equivariant, zero-CoM)
+
+
 # Mini-SimpleFold — Build, Overfit Validation & Tuning Report
 
 **Status: COMPLETE — stopped before full-dataset ESM-2 caching / full-scale training, per guardrails.**
@@ -934,3 +961,350 @@ top-20% most confident predictions.
    short Stage-2.5 chirality-heavy ft); verify with `diag_chiral_timeline.py` on test.
 3. **pLDDT**: retrain the head on the ensemble winner at `sample_steps 200` (paper value)
    for a final calibration pass; expected Spearman gain from the longer samples is modest.
+
+---
+# Phase 9 — Accuracy Push via Independent Equal-Wall-Clock Ablations (H1–H8)
+
+**Status: IN PROGRESS — Wave 1 complete (H1–H5 scored), AFDB cache built, ESM2-3B+APC
+cache extraction running. Zero `test` peeking during ablation selection: every rung
+evaluates strictly on the 174 `valid` monomers (S=100, τ=0.01).**
+
+Pre-registered hypotheses & prune rules were saved verbatim to
+`mini_simplefold/runs/phase9_ablations/HYPOTHESES.md` BEFORE any run.
+
+## 9.0 Protocol
+
+Every ablation: fixed **20-minute active GPU training budget (1,200 s**,
+excluding `torch.compile` warmup steps 0–5 and validation time), linear warmup
+(1,000 steps) + **constant lr = 1.0e-4** (`min_lr_ratio: 1.0` — step-count
+differences between faster and slower models are never confounded by cosine
+decay), `seed: 42`, `compile: true`, validation on **all 174 valid monomers**
+at 5/10/15/20-min active-wall-clock marks AND at equal-step milestones
+(5k, 10k). New harness keys: `training.max_wall_seconds`, `val_wall_minutes`,
+`val_step_milestones` (active time excludes compile warmup + validation).
+
+## 9.1 Implementation (all toggleable, exact Phase-8 checkpoint compatibility)
+
+* **Trunk capacity** (`model.d_model/n_layers/n_heads/dropout/esm_dropout/esm_dim`):
+  arbitrary (d, L, H) + light dropout; `esm_dim` 1280 (650M) / 2560 (3B).
+* **`restype` + static sequence/APC pair bias** (`use_restype`, `use_seq_pair_bias`,
+  `use_apc_contacts`): 21-dim one-hot into the token stream; `StaticPairBiasEncoder`
+  computes `[s_i + s_j (d_sq=64), a_i·b_j (rank=32)]` (+ APC 8 Gaussian RBFs over
+  [0,1] + raw p, 9 ch) → LN → Linear(64) → SiLU → **zero-init** Linear(→ H),
+  **once per unique protein BEFORE B_c expansion and BEFORE the sampling loop**
+  (nearly free at train and inference).
+* **SO(3)-equivariant self-conditioning** (`use_self_cond`, `self_cond_prob`):
+  fixed-shape `x1_prev [B,L,3]` + `has_prev [B,1,1]` (0.0/1.0) at EVERY call →
+  zero `torch.compile` graph breaks; strictly invariant/chiral 1D features of
+  `x1_prev` (radius, projections onto `a0_hat`, chiral volumes with `n_glob`,
+  `‖x1_prev − x_t‖`) + 20-RBF + signed-chiral pair channels in
+  `PairBiasEncoder`, both through **zero-init** projections gated by `has_prev`
+  (exact 0.0 contribution when `has_prev = 0`).
+* **Variable-length + spatial crops** (`crop_len_min`, `spatial_crop_prob`):
+  `L_c ~ UniformInt(crop_len_min, min(L, crop_len))`; spatial crops keep the
+  `L_c` 3D-nearest valid residues around a random anchor, sorted by original
+  index, with `segment_ids` broken at EVERY non-consecutive index jump and true
+  `residue_index` feeding the pair-bias separation + RoPE.
+* **AFDB SwissProt** (`prepare_afdb.py`): streamed `swissprot_pdb_v6.tar`
+  (28.7 GB; members are gzipped PDBs), filters 30 ≤ L ≤ 128 / mean pLDDT > 85 /
+  std < 15 / unbroken bonds, dedup by `seq_sha1`, **zero-leakage filter**
+  (4-mer prefilter + Biopython `PairwiseAligner`, ≥ 30% identity to ANY of the
+  426 unique valid/test monomers removed; catches synthetic 35% decoys —
+  pinned in pytest).
+* **ESM2-3B + APC cache** (`cache_esm.py --esm3b`): frozen Layer-36 `[L, 2560]`
+  bf16 + pretrained contact-head APC `[L, L]` → `uint8` (`round(clamp(p,0,1)*255)`)
+  in ONE forward per unique sequence; `{pool}.bin` + `{pool}.apc.bin` memmaps,
+  sha1-keyed entries `[emb_off, L, apc_off]`.
+* **Mixed 50/50 sampling** (`data.mix_split`, `data.mix_frac`):
+  `MixedTrainDataset` + `MixedBatchSampler` (cluster-balanced within each side).
+
+**Pytest: 105/105** (93 Phase-≤8 + 12 new in `test_phase9_upgrades.py`):
+exact SO(3) equivariance **< 1e-4** and strict reflection breaking with
+self-cond + seq-pair + restype + APC ALL active simultaneously; zero-init
+identity (`has_prev = 0` → bit-identical outputs); spatial-crop alignment
+(coords/restype/esm/apc from identical `idx`, segment breaks at every jump);
+35%-identity decoy leakage catch; bf16 + `torch.compile` forward/backward
+finiteness at **22.83M** (384/8/12) and **59.16M** (512/12/16) with checkpoint
+round-trip; constant-LR protocol pin.
+
+**Critical perf gotcha (found & fixed):** passing `residue_index [B, L]`
+unconditionally costs **95 ms/step** compiled (174 vs 79 ms — per-sample RoPE
+tables + `[B,L,L]` separation replace the shared `[L,L]` tables). Fix:
+`residue_index` is shift-invariant for contiguous crops/full chains → the key
+is emitted ONLY for spatial crops; all callers use `.get`. M0 fast path back to
+**92.1 ms/step / 174k tok/s** (matches Phase-8 A1).
+
+## 9.2 Wave-1 isolated ablations (existing ESM2-650M cache, zero re-cache)
+
+| rung | ms/step | speed vs M0 | peak VRAM | steps@20m | tm@5k | tm@10k | tm@10m | tm@20m | Δ@20m | bond | chir% | verdict |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| M0 (control) | 92.1 | 1.00 | 4.34 | 24,729 | 0.426 | 0.591 | 0.613 | **0.658** | — | 0.033 | 95.5 | control |
+| A_opt | 86.2 | 1.07 | 4.37 | 26,030 | 0.451 | 0.612 | 0.642 | **0.672** | **+0.014** | 0.060 | 96.9 | **H1 KEEP (Confirmed)** |
+| A_aug | 162.9 | 0.57 | 4.56 | 13,660 | 0.450 | 0.577 | 0.493 | 0.615 | −0.043 | 0.040 | 96.1 | **H2 PRUNE (Falsified)** |
+| A_seqpair | 106.0 | 0.87 | 4.75 | 20,270 | 0.461 | 0.612 | 0.615 | 0.656 | −0.002 | 0.034 | 96.3 | **H3 PRUNE (Falsified)** |
+| A_selfcond | 125.9 | 0.73 | 4.42 | 17,598 | 0.475 | 0.615 | 0.606 | 0.657 | −0.001 | 0.031 | 95.9 | **H4 PRUNE (override)** |
+| A_scale55m | 171.0 | 0.54 | **7.98** | 11,697 | **0.547** | **0.624** | 0.566 | 0.639 | −0.019 | 0.032 | 97.6 | **H5 KEEP (equal-step rule)** |
+| W1_combo | 229.2 | 0.40 | 8.12 | 8,167 | 0.516 | — | 0.456 | 0.609 | −0.049 | 0.085 | 95.5 | synergy check (see below) |
+
+**Hypothesis scorecard (Wave 1):**
+
+* **H1 (A_opt) — CONFIRMED / KEEP.** Δ@20m = **+0.014 ≥ +0.010** with
+  chirality 96.9% ≥ 95% and bond 0.060 ≤ 0.06 Å (exactly at the gate). The
+  (B_p=32, B_c=4) profile is also *faster* than M0 (86.2 vs 92.1 ms/step —
+  larger GEMMs), so the win is pure ROI.
+* **H2 (A_aug) — FALSIFIED / PRUNE.** Δ@20m = **−0.043**. Variable crops
+  (48–128) cut the per-step valid-token count (mean L_c ≈ 88 vs 128) AND the
+  spatial-crop `residue_index` path costs the compiled hot loop; dropout
+  regularization needs a longer horizon than 20 min to pay off.
+* **H3 (A_seqpair) — FALSIFIED / PRUNE.** Δ@20m = **−0.002**. Strong early
+  equal-step lift (+0.035 @5k) but the ~15% step-time overhead of the static
+  pair bias exactly cancels it by 20 min.
+* **H4 (A_selfcond) — PARTIALLY CONFIRMED per the pre-registered rule, but
+  PRUNED BY POST-HOC OVERRIDE (user decision, documented):** the
+  pre-registered OR branch fired (equal-step +0.049 @5k; 15→20-min slope
+  +0.017 vs +0.010), but the slope comparison is a **curve-position
+  artifact** — it compares A_selfcond at steps 13.3k→17.6k against M0 at
+  steps 18.5k→24.7k. At equal 10k steps A_selfcond is only **+0.003**
+  above A_opt (0.615 vs 0.612) at **1.46× the step cost** (125.9 vs
+  86.2 ms/step), and stacking it in W1_combo degraded both equal-step
+  TM (0.516 vs A_scale55m's 0.547 @5k) and bond error (0.085 Å).
+  **Verdict: PRUNE.**
+* **H5 (A_scale55m) — PARTIALLY CONFIRMED / KEEP** (pre-registered OR branch):
+  20-min Δ = −0.019, but equal-step lift **+0.121 @5k / +0.033 @10k ≥ +0.020**
+  with a steeper late slope (+0.029 vs +0.010); VRAM 7.98 GiB < 10.5 at (16,8)
+  — no (8,8)/(16,4) fallback needed. The 55M trunk is the clear per-step
+  winner; at the 100k-step champion horizon (step parity, not wall parity) it
+  is the capacity bet.
+* **W1_combo (synergy check):** at the 20-min equal-wall-clock horizon the
+  KEEP levers' slowdowns COMPOUND (229 ms/step, 2.5× M0) and the combo
+  lands at 0.609 — below M0 and every individual rung on wall-clock.
+  **Post-hoc decision (user): Wave-2 runs on the `A_opt` base instead** —
+  an 8k-steps/20m base starves ablation signal-to-noise (especially for
+  `B_afdb`), and the H4 override above removes the self-cond lever from
+  the stack. The 55M capacity question is deferred to a **clean Step-4.5
+  showdown** (`C_24m` vs `C_55m`, 40-min each) on the winning Wave-2
+  stack, judged at 40-min wall-clock (Δ ≥ 0.000) OR equal-20k-steps
+  (≥ +0.020 with a steeper 30→40-min slope).
+
+**Wave-2 protocol (updated per the redirect):** `B_esm3b` = A_opt +
+ESM2-3B Layer-36 (H6, compared against A_opt's 0.672); `B_apc` =
+B_esm3b + APC contacts (H7); `B_afdb` = winner of {A_opt, B_esm3b,
+B_apc} + 50/50 AFDB/PDB mixed sampling (H8). Pre-registered KEEP/PRUNE
+thresholds for H6–H8 unchanged.
+
+## 9.3 AFDB SwissProt short monomers (zero-leakage)
+
+`swissprot_pdb_v6.tar` (28.7 GB, EBI; **v4 is no longer hosted**; members are
+**gzipped** PDBs — the parser streams `tarfile` + `gzip` without unpacking
+542k loose files onto drvfs):
+
+| stage | count |
+|---|---|
+| scanned | 550,122 |
+| quality pass (30 ≤ L ≤ 128, pLDDT mean > 85, std < 15, bonds 2–4.5 Å) | 55,046 |
+| duplicates removed (`seq_sha1`) | 16,288 |
+| **removed for ≥ 30% identity to valid/test** | **22,660** |
+| **kept (unique, leak-free)** | **16,098** |
+
+Length distribution (10-res bins): 30s: 1,748 · 40s: 1,333 · 50s: 1,601 ·
+60s: 2,751 · 70s: 1,752 · 80s: 2,190 · 90s: 1,437 · 100s: 1,185 · 110s: 973 ·
+120s: 1,128. Sidecar: `mini_simplefold/parsed/afdb_swissprot_128` (+ audit
+json). Parse + filter wall-clock: **25.9 min**.
+
+## 9.4 ESM2-3B Layer-36 + uint8 APC cache (Wave 2)
+
+**Mandatory 64-sequence probe (length-stratified, L up to 512):** peak VRAM
+**10.89 GiB < 13 GiB** (no GTT spill; weights cast bf16 → 5.6 GiB), 2,311
+rows/s cold → projected **108.6 min ≤ 2.5 h**, footprint 71.82 GiB emb +
+4.21 GiB APC → **all time-guard gates PASSED, no `pdb_crops_384` cap
+needed**. `/mnt/d` free after: ~310 GiB.
+
+*(extraction of pdb_crops_512 / valid / test / afdb_swissprot_128 pools in
+progress — Wave-2 results appended below when complete)*
+
+## 9.5 ESM2-3B + APC cache extraction (COMPLETE)
+
+| pool | unique seqs | rows | emb GiB | APC GiB | time |
+|---|---|---|---|---|---|
+| pdb_crops_512 | 60,651 | 15,061,397 | 71.82 | 4.21 | 82.1 min |
+| valid | 134 | 12,886 | 0.06 | <0.01 | 4 s |
+| test | 186 | 17,345 | 0.08 | <0.01 | 4 s |
+| afdb_swissprot_128 | 16,098 | 1,211,843 | 5.78 | 0.10 | 3.2 min |
+
+Verification: all four pools readable (`[L, 2560]` bf16 + `[L, L]` uint8,
+spot-checked), entry counts match, and **zero-leakage assertions pass**
+(no valid/test sha1 appears in the train or AFDB pools). `/mnt/d` free
+after: **314 GiB**. Weights cast bf16 (5.6 GiB VRAM); peak extraction
+VRAM 10.89 GiB < 13 (probe).
+
+## 9.6 Wave-2 isolated ablations (base = A_opt per the redirect)
+
+| rung | ms/step | steps@20m | tm@5k | tm@10k | tm@10m | tm@20m | Δ@20m | bond | chir% | verdict |
+|---|---|---|---|---|---|---|---|---|---|---|
+| A_opt (base)  | 86.2  | 26,030  | 0.451 | 0.612 | 0.642 | **0.672** | — | 0.060 | 96.9 | (Wave-1 KEEP) |
+| B_esm3b       | ~93   | 18,906  | 0.450 | 0.620 | 0.587 | **0.673** | +0.001 | 0.070 | 97.1 | **H6 PRUNE (Falsified)** |
+| B_apc         | ~172  | 7,794   | 0.478 | —     | 0.461 | 0.560 | **−0.113** | 0.133 | 80.6 | **H7 PRUNE (Falsified)** |
+| B_afdb        | ~92   | 20,054  | 0.449 | 0.571 | 0.546 | 0.640 | **−0.033** | 0.104 | 96.3 | **H8 PRUNE (Falsified)** |
+
+* **H6 (B_esm3b) — FALSIFIED / PRUNE.** 20-min Δ vs A_opt = **+0.001**
+  (0.6729 vs 0.6719 — a statistical tie), far below the +0.020
+  confirmation target and the +0.008 KEEP gate. Equal-step +0.008 @10k
+  (0.620 vs 0.612) does not justify 2× the cache footprint (77.9 vs
+  35.9 GiB) for the champion. The frozen 650M Layer-33 representation
+  is already sufficient at this scale/horizon.
+* **H7 (B_apc) — FALSIFIED / PRUNE.** 20-min Δ vs B_esm3b = **−0.113**.
+  The static APC bias costs ~1.8× step time (the `[B_p, L, L, 9]` RBF
+  expansion + LN over 105 pair channels per step) and its zero-init
+  projection cannot learn to exploit the contact prior within 20 min —
+  the rung spends the whole budget below 0.56 with degraded bond
+  (0.133 Å) and chirality (80.6%).
+* **H8 (B_afdb) — FALSIFIED / PRUNE.** 20-min Δ vs B_esm3b = **−0.033**
+  (and bond 0.104 vs 0.070). At this horizon the 50/50 AFDB mix halves
+  the experimental-PDB gradient supply with high-confidence *predicted*
+  structures; the equal-step curve (0.571 vs 0.620 @10k) shows the
+  dilution is real, not a throughput artifact. (A distilled-data payoff
+  would need a much longer horizon — out of the 20-min ROI scope.)
+* **W2_best = B_esm3b (0.6729)** — by the winner-selection convention
+  (highest 20-min val_tm), a statistical tie with A_opt (0.6719).
+
+**Wave-2 loader fix (regression-tested):** `MixedBatchSampler` yields
+index LISTS and must be wired as `batch_sampler=` (a plain `sampler=`
+feeds whole lists into `dataset[__getitem__]`); `batch_size/shuffle/
+sampler/drop_last` must be omitted entirely in that branch.
+
+## 9.7 Lean closure: honest timer, /mnt/d I/O, APC fast path (user intervention 3)
+
+**Step 1 — wall-clock timer audit & fix.** The Phase-9.0–9.6 budgets
+measured HOST-side time: with async kernel launches the host runs ~2×
+ahead of the GPU (syncing only every 10 steps at the logging `.item()`),
+so a "1,200 s" budget bought ~2× true GPU wall (A_opt: 26,030 steps ×
+~94 ms ≈ 2,447 s). **Fix:** a per-step `torch.cuda.synchronize()` at the
+step boundary — `active_train_s` now measures TRUE training wall time —
+plus an explicit `data_ms_per_step` column (DataLoader wait + H2D) in
+the CSV and log lines. All runs from `B_apc_fast` onward are honest.
+
+**Step 1 — /mnt/d I/O probe** (real hot loop, real drvfs reads, 3B cache,
+50 steady steps, GPU-drained medians):
+
+| (B_p, B_c) | workers | ms/step | data wait | wait % | tok/s |
+|---|---|---|---|---|---|
+| (32, 4) | 2 | 155.3 | 44.0 ms | **28.4%** | 92,402 |
+| (32, 4) | 4 | 104.7 | 0.9 ms | 0.9% | 141,118 |
+| **(16, 8)** | **2** | **103.9** | **0.9 ms** | **0.8%** | **141,339** |
+| (16, 8) | 4 | 104.0 | 0.9 ms | 0.8% | 141,125 |
+
+The (32,4)/w=2 profile used by the Wave-2 rungs lost **28.4%** of every
+step to drvfs read waits (the B_esm3b step deficit). **Locked:
+(16,8) w=2** (statistically tied with (32,4) w=4; fewer workers, the
+Phase-8 profile). `prefetch_factor=4` added to all loaders.
+
+**Step 2 — APC-only fast path.** `StaticPairBiasEncoder` with
+`use_seq_pair_bias: false` now builds ONLY
+`Linear(9→16) → SiLU → zero-init Linear(16→H)` (9 channels = 8 Gaussian
+RBFs + raw p; no s/t/a/b projections, no 105-ch LayerNorm — pytest pins
+the exact parameter count and their absence, plus equivariance < 1e-4
+and reflection breaking with the APC-only bias). The `.apc.bin` crop
+slicing was verified cheap: `apc[sel][:, sel]` copies at most
+`L_c × L_src` uint8 rows (64 KB) — never the full matrix.
+
+**Step 2 — overhead check: +30% (FAILS the ≤ +15% gate).** Clean
+100-step compiled medians: B_esm3b 91.9–103.6 ms/step vs B_apc_fast
+124.4–134.5 ms/step. Three fixes attempted, none recovered it:
+(1) the static-bias add moved INSIDE the `PairBiasEncoder` fp32 island
+(was an outer-graph `[B,H,L,L]` fp32 add), (2) the static-pair encoder
+compiled (`train.py` installs `model._compiled_static_pair`; parameters
+shared → EMA/state_dict clean), (3) the `p.max() > 1.5` uint8 detection
+replaced by a dtype check (killed a per-step host-device sync).
+Isolation (synthetic, detached-bias): ~+38 ms from graph presence +
+~25 ms from the grad path. **Root cause: graph topology** — a second
+differentiable `[B_p,H,L,L] → expand(B_c) → add` branch forces Inductor
+to materialize the `[B,H,L,L]` grad split and run a strided
+`view(B_p,B_c,H,L,L).sum(dim=1)` backward reduction.
+
+**Step 3 — clean 20-min B_apc_fast (honest timer, (16,8) w=2):**
+
+| rung | ms/step | steps@20m | tm@5k | tm@10m | tm@15m | tm@20m | bond | chir% |
+|---|---|---|---|---|---|---|---|---|
+| B_apc_fast | ~127 | 9,464 | 0.479 | 0.469 | 0.535 | **0.572** | 0.106 | 87.9 |
+
+**Branch rule (user intervention 4):** `val_tm @ final` = 0.572 < 0.640
+AND `val_tm @ 20m` = 0.572 < 0.681 → **Branch A: H7 PRUNE permanently**
+(no direct-concat bypass needed). The APC prior's early equal-step
+flicker (0.479 vs 0.450 @5k) does not survive: under the honest timer
+APC ends 20 min at 0.572 with degraded bond (0.106) and chirality
+(87.9%). **W2_best = opt + esm3b.**
+
+*(Note: the §9.2/§9.6 tables above were measured under the OLD
+host-side timer — their wall-clock budgets were effectively ~2× and
+their ms/step columns undercount; the equal-step columns and all
+KEEP/PRUNE verdicts stand, and the honest-timer runs above supersede
+the wall-clock columns.)*
+
+## 9.8 Step-4 capacity showdown (honest 40-min wall, W2_best = opt + esm3b)
+
+| rung | ms/step | data wait | VRAM | steps@40m | tm@10k | tm@10m | tm@20m | tm@30m | tm@40m | 30→40 slope | bond | chir% |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| C_24m (384×8) | 97.9 | 0.8% | 4.4 | 24,520 | 0.564 | 0.491 | 0.619 | 0.670 | **0.680** | +0.010 | 0.063 | 97.5 |
+| C_55m (512×12) | 197.5 | 0.8% | 8.0 | 12,153 | **0.656** | 0.385 | 0.573 | 0.645 | 0.662 | +0.017 | 0.072 | 97.0 |
+
+**Capacity KEEP rule:** C_55m at 40 min = 0.662 vs C_24m 0.680 →
+**Δ = −0.018 < 0.000** ✗; the equal-20k-steps clause cannot fire (C_55m
+reached only 12,153 steps). → **KEEP 24M.** *Honest caveat for the
+sign-off decision:* the 55M's equal-step lift at 10k is **+0.092**
+(0.656 vs 0.564) — at 100k-step parity it would likely win, but at
+**2.0× the wall cost** (197.5 vs 97.9 ms/step → 5.5 h vs 2.8 h per
+100k run, and 2× again per ensemble seed). The pre-registered rule
+optimizes accuracy-per-hour; a step-parity champion is a legitimate
+alternative if the user prefers raw accuracy over ensemble breadth.
+
+**Loader-profile note (user question during the showdown):** C_24m's
+equal-step trail vs the old B_esm3b run (0.564 vs 0.620 @10k) is the
+**(16,8) vs (32,4)** profile: the I/O probe's throughput tie
+(103.9 vs 104.7 ms/step) hides that (32,4) draws **2× the unique
+proteins per step**. `champion_v2` therefore uses **(32,4) w=4**
+(equal throughput, 2× gradient diversity — the profile B_esm3b's
+0.620@10k / 0.673@18.9k curve was measured on).
+
+## 9.9 Final Phase-9 hypothesis scorecard (H1–H8 + capacity)
+
+| id | lever | verdict | evidence |
+|---|---|---|---|
+| H1 | A_opt profile/schedule | **KEEP (Confirmed)** | +0.014 @20m AND faster (86.2 vs 92.1 ms/step) |
+| H2 | A_aug var/spatial crops + dropout | PRUNE (Falsified) | −0.043 @20m |
+| H3 | A_seqpair static seq bias + restype | PRUNE (Falsified) | −0.002 @20m (early lift eaten by 15% overhead) |
+| H4 | A_selfcond SO(3) self-conditioning | **PRUNE (user override)** | slope rule = curve-position artifact; +0.003 @10k at 1.46× cost |
+| H5 | A_scale55m capacity | superseded by Step-4 | see C_24m/C_55m below |
+| H6 | B_esm3b ESM2-3B | PRUNE as a *lever*; **locked as floor** (user) | +0.001 @20m (tie); kept for the champion |
+| H7 | B_apc / B_apc_fast APC contacts | **PRUNE (Branch A, permanent)** | 0.572 @9.4k/20m < 0.640/0.681; +30% step overhead (graph topology) |
+| H8 | B_afdb AFDB mix | PRUNE (Falsified) | −0.033 @20m, bond 0.104 |
+| — | C_24m vs C_55m capacity | **KEEP 24M** | 0.680 vs 0.662 @40m (Δ −0.018); 55M equal-step +0.092 @10k documented |
+
+## 9.10 Pruned `champion_v2.yaml` — awaiting sign-off (NOT launched)
+
+**Stack:** A_opt hyperparams (`(B_p=32, B_c=4)` w=4, `t_logit 0.2/1.4`,
+`lambda_chiral 0.5`, `lambda_lddt 1.5`) + ESM2-3B Layer-36 (`esm_dim
+2560`, cache `/mnt/d/mini_simplefold_cache_3b`) + **24M trunk
+(384×8×12)** + Phase-8 sampler (SDE τ=0.01, η=0.05, 2-decade log grid,
+S=200). Everything else PRUNED.
+
+**10-step compiled probe (100 steady steps, honest timer):**
+**100.0 ms/step, 0.8% DataLoader wait, 4.42 GiB peak VRAM, 149k tok/s.**
+
+| budget | projected wall (training only) | incl. validations (~40 × ~35 s) |
+|---|---|---|
+| 100k steps | **2.78 h** | ~3.2 h |
+| 150k steps | 4.17 h | ~4.7 h |
+| 3-seed ensemble (100k × 3) | 8.3 h | ~9.7 h |
+| 5-seed ensemble (100k × 5) | 13.9 h | ~16.2 h |
+
+**Launch command (awaiting sign-off):**
+
+```
+PYTHONPATH=$(pwd) python -m mini_simplefold.train \
+    --config mini_simplefold/configs/champion_v2.yaml \
+    2>&1 | tee mini_simplefold/runs/champion_v2.log
+```
+
+**Phase 9 STOPS here per guardrail** — no `test` evaluation was run on
+any ablation; the champion launch, its Stage-2 finetune, the test-set
+evaluation, and the multi-seed ensemble all await explicit sign-off.
