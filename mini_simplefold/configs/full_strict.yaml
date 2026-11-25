@@ -1,0 +1,57 @@
+# Reference FULL-RUN config (not executed in this phase -- guardrail).
+# Full ProteinFlow short-monomer set, cosine decay to 5% LR, 100k steps.
+data:
+  train_split: train
+  val_split: valid
+  val_max_proteins: 64
+  min_len: 30
+  max_len: 128
+  monomers_only: true
+  max_missing_frac: 0.10
+  parsed_dir: mini_simplefold/parsed
+
+cache:
+  enabled: true
+  dir: /mnt/d/proteinflow_cache/esm2_layer33   # D: drive (C: is 95% full)
+
+model:
+  use_pair_bias: false
+  use_plddt_head: true
+
+flow:
+  t_dist: logit_normal
+  # SimpleFold paper schedule: p(t) = 0.98 LN(0.8, 1.7) + 0.02 U(0,1).
+  t_unif_mix: 0.02
+  t_logit_mu: 0.8
+  t_logit_sigma: 1.7
+  use_kabsch_ot: false
+  self_cond_prob: 0.0
+  lambda_lddt: 1.0
+  lddt_schedule: simplefold_finetune
+  lambda_geom: 0.0
+  lambda_chiral: 2.0
+  lambda_plddt: 0.1
+  sampler: sde
+  tau: 0.01
+  sde_eta: 0.01
+  time_grid: log
+  sample_steps: 200
+  val_sample_steps: 100
+  eval_sample_steps: 200
+
+training:
+  seed: 42
+  total_steps: 100000
+  warmup_steps: 1000
+  lr: 3.0e-4
+  weight_decay: 1.0e-2
+  grad_clip: 1.0
+  ema_decay: 0.999
+  min_lr_ratio: 0.05
+  batch_size: 16
+  num_copies: 8
+  log_interval: 10
+  val_interval: 2500
+  checkpoint_interval: 2500
+  output_dir: mini_simplefold/runs/full_strict
+  resume: false

@@ -1,0 +1,61 @@
+# pLDDT smoke check on the 32-protein pair-bias overfit checkpoint:
+# 200 steps of the standalone frozen-trunk pLDDT stage (SimpleFold
+# Section 2.5 / Fig. 8) to confirm the pipeline runs cleanly (no OOM,
+# trunk bit-identical, Spearman metric computed and checkpointed).
+data:
+  train_split: train
+  val_split: train          # overfit convention (same 32 proteins)
+  eval_split: train
+  val_max_proteins: 32
+  min_len: 30
+  max_len: 128
+  monomers_only: true
+  max_missing_frac: 0.10
+  parsed_dir: mini_simplefold/parsed
+
+cache:
+  enabled: true
+  dir: mini_simplefold/cache_mini
+
+model:
+  use_pair_bias: true
+  use_qk_norm: true
+  use_plddt_head: false    # folding runs carry NO joint head
+
+flow:
+  t_dist: logit_normal
+  t_unif_mix: 0.02
+  t_logit_mu: 0.8
+  t_logit_sigma: 1.7
+  lambda_lddt: 1.0
+  lddt_schedule: simplefold_finetune
+  lambda_chiral: 2.0
+  lambda_plddt: 0.0
+  sampler: sde
+  tau: 0.01
+  sde_eta: 0.01
+  time_grid: log
+  sample_steps: 200
+  val_sample_steps: 100
+  eval_sample_steps: 200
+
+plddt:
+  folding_checkpoint: mini_simplefold/runs/overfit_32_pairbias/best.pt
+  sample_steps: 100        # fast smoke; full runs use 200
+  tau: 0.3                 # paper pLDDT-stage folding temperature
+  lr: 1.0e-4
+  total_steps: 200
+  warmup_steps: 20
+  batch_size: 8
+  n_layers: 4
+  n_heads: 4
+  val_interval: 100
+  log_interval: 20
+  output_dir: mini_simplefold/runs/overfit_32_pairbias/plddt
+
+training:
+  seed: 42
+  batch_size: 8
+  num_copies: 8
+  output_dir: mini_simplefold/runs/overfit_32_pairbias
+  resume: false

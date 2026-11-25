@@ -22,3 +22,9 @@ cache/
 
 # Runtime logs
 logs/
+
+# mini_simplefold runtime artifacts (checkpoints, eval outputs, training logs)
+mini_simplefold/runs/
+# Parsed structure data (large binaries)
+mini_simplefold/parsed/
+mini_simplefold/cache_mini/

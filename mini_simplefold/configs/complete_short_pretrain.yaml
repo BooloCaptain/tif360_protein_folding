@@ -1,0 +1,76 @@
+# Regime B Stage 1 (complete-domain competitor): complete uncropped short
+# chains. Cluster-balanced 30 <= L <= 128 ALL chains (monomers + complex
+# chains, ~27.4k) -- zero cut-domain artifacts by construction. Same
+# hyperparams as Regime A Stage 1; shares the pdb_crops_512 dedup pool
+# (complete_short_128 sequences are a subset).
+data:
+  train_split: train
+  val_split: valid
+  eval_split: test
+  val_max_proteins: 32
+  min_len: 30
+  max_len: 128
+  monomers_only: false
+  max_missing_frac: 0.10
+  cluster_balanced: true
+  pool: complete_short_128
+  # Validation on the target distribution (short monomers; identical to
+  # the train filters here, spelled out for clarity).
+  val_monomers_only: true
+  val_max_len: 128
+  pad_to_max_len: true       # fixed L=128 batches: zero recompiles
+  parsed_dir: mini_simplefold/parsed
+
+cache:
+  enabled: true
+  dir: /mnt/d/mini_simplefold_cache
+  split: pdb_crops_512    # subset of the shared dedup pool
+
+model:
+  use_pair_bias: true
+  use_qk_norm: true
+  use_chiral_pair_bias: true  # signed binormal s_ij pair feature (SO(3))
+  use_chiral_1d: true         # multi-scale c_i^(k), k in {1,2,4}
+  so3_equivariant: true       # global-anchor SO(3) I/O adapter (Phase 7)
+  num_anchors: 16
+  use_plddt_head: false
+
+flow:
+  t_dist: logit_normal
+  t_unif_mix: 0.02
+  t_logit_mu: 0.8
+  t_logit_sigma: 1.7
+  use_kabsch_ot: false
+  self_cond_prob: 0.0
+  lambda_lddt: 1.0
+  lddt_schedule: constant   # paper Stage-1 pretraining alpha(t) = 1
+  lambda_geom: 0.0
+  lambda_chiral: 2.0
+  chiral_schedule: t         # full early-t chirality pressure
+  lambda_plddt: 0.0
+  sampler: sde
+  tau: 0.01
+  sde_eta: 0.05           # Appendix E.5 (stability-capped in sampler)
+  time_grid: log
+  sample_steps: 200
+  val_sample_steps: 100
+  eval_sample_steps: 200
+
+training:
+  seed: 42
+  total_steps: 50000
+  warmup_steps: 2000
+  lr: 1.0e-4
+  weight_decay: 1.0e-2
+  grad_clip: 1.0
+  ema_decay: 0.999
+  min_lr_ratio: 0.05
+  batch_size: 16
+  num_copies: 8
+  amp: true
+  compile: true
+  log_interval: 10
+  val_interval: 2500
+  checkpoint_interval: 5000
+  output_dir: mini_simplefold/runs/complete_short_pretrain
+  resume: false

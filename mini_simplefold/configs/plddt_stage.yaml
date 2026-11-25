@@ -1,0 +1,81 @@
+# Standalone frozen-trunk pLDDT stage (SimpleFold Section 2.5 / Fig. 8)
+# -- PRODUCTION TEMPLATE. Point plddt.folding_checkpoint at the WINNING
+# Regime A/B Stage-2 checkpoint (best.pt) after the two-regime bake-off,
+# then run:
+#   python -m mini_simplefold.train_plddt \
+#     --config mini_simplefold/configs/plddt_stage.yaml
+# The trunk is compiled (compile_trunk) to accelerate the on-the-fly
+# 200-step SDE sampling; the frozen-trunk bit-identity assert stays on
+# the uncompiled module. Train on the SAME pool/cache as the winner's
+# Stage-2 (pdb_crops_512 dedup pool on /mnt/d).
+data:
+  train_split: train
+  val_split: valid
+  eval_split: test
+  val_max_proteins: 32
+  min_len: 30
+  max_len: 128
+  monomers_only: false    # complete_short_128 pool: ALL short chains
+  max_missing_frac: 0.10
+  cluster_balanced: true
+  pool: complete_short_128  # wider error diversity than strict monomers
+  # Validate on the exact 174 short-monomer target distribution.
+  val_monomers_only: true
+  val_max_len: 128
+  parsed_dir: mini_simplefold/parsed
+
+cache:
+  enabled: true
+  dir: /mnt/d/mini_simplefold_cache
+  split: pdb_crops_512    # strict monomers are a SUBSET of the pool
+
+model:
+  use_pair_bias: true
+  use_qk_norm: true
+  use_chiral_pair_bias: true
+  use_chiral_1d: true
+  so3_equivariant: true       # must match the folding checkpoint (A2)
+  num_anchors: 16
+  use_plddt_head: false  # folding checkpoints carry NO joint head
+
+flow:
+  t_dist: logit_normal
+  t_unif_mix: 0.02
+  t_logit_mu: 0.8
+  t_logit_sigma: 1.7
+  lambda_lddt: 1.0
+  lddt_schedule: simplefold_finetune
+  lambda_chiral: 2.0
+  chiral_schedule: t
+  lambda_plddt: 0.0
+  sampler: sde
+  tau: 0.01
+  sde_eta: 0.05           # Appendix E.5 (stability-capped in sampler)
+  time_grid: log
+  sample_steps: 200
+  val_sample_steps: 100
+  eval_sample_steps: 200
+
+plddt:
+  # >>> WINNER (Regime A, valid val_tm 0.6643 > B2 0.6297) <<<
+  folding_checkpoint: mini_simplefold/runs/pdb_crops_monomer_ft/best.pt
+  sample_steps: 100        # fast on-the-fly SDE samples (spec Step 5)
+  tau: 0.3                # paper pLDDT-stage folding temperature
+  lr: 1.0e-4
+  weight_decay: 1.0e-2
+  total_steps: 3000
+  warmup_steps: 100
+  batch_size: 8
+  n_layers: 4
+  n_heads: 4
+  compile_trunk: true     # compiled frozen trunk (fast on-the-fly SDE)
+  val_interval: 500
+  log_interval: 10
+  output_dir: mini_simplefold/runs/plddt_stage
+
+training:
+  seed: 42
+  batch_size: 8
+  num_copies: 8
+  output_dir: mini_simplefold/runs/pdb_crops_monomer_ft
+  resume: false

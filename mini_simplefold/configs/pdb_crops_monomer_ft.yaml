@@ -1,0 +1,73 @@
+# Regime A Stage 2: short-monomer finetuning from the pdb_crops pretrain.
+# init_from loads the Stage-1 EMA weights (fresh optimizer/scheduler/step);
+# paper finetuning: lddt_schedule simplefold_finetune (alpha = 1 + 8 relu(t-0.5)),
+# lr 5e-5. Train pool: the 6,754 strict short monomers (L <= 128,
+# cluster-balanced); validation on the 174 valid monomers.
+data:
+  train_split: train
+  val_split: valid
+  eval_split: test
+  val_max_proteins: 32
+  min_len: 30
+  max_len: 128
+  monomers_only: true
+  max_missing_frac: 0.10
+  cluster_balanced: true
+  pool: strict_monomers_128
+  pad_to_max_len: true       # fixed L=128 batches: zero recompiles
+  parsed_dir: mini_simplefold/parsed
+
+cache:
+  enabled: true
+  dir: /mnt/d/mini_simplefold_cache
+  split: pdb_crops_512    # strict monomers are a SUBSET of the pool
+
+model:
+  use_pair_bias: true
+  use_qk_norm: true
+  use_chiral_pair_bias: true  # signed binormal s_ij pair feature (SO(3))
+  use_chiral_1d: true         # multi-scale c_i^(k), k in {1,2,4}
+  so3_equivariant: true       # global-anchor SO(3) I/O adapter (Phase 7)
+  num_anchors: 16
+  use_plddt_head: false
+
+flow:
+  t_dist: logit_normal
+  t_unif_mix: 0.02
+  t_logit_mu: 0.8
+  t_logit_sigma: 1.7
+  use_kabsch_ot: false
+  self_cond_prob: 0.0
+  lambda_lddt: 1.0
+  lddt_schedule: simplefold_finetune   # paper Stage-2 finetuning alpha(t)
+  lambda_geom: 0.0
+  lambda_chiral: 2.0
+  chiral_schedule: t         # full early-t chirality pressure
+  lambda_plddt: 0.0
+  sampler: sde
+  tau: 0.01
+  sde_eta: 0.05           # Appendix E.5 (stability-capped in sampler)
+  time_grid: log
+  sample_steps: 200
+  val_sample_steps: 100
+  eval_sample_steps: 200
+
+training:
+  seed: 42
+  total_steps: 15000
+  warmup_steps: 500
+  lr: 5.0e-5              # paper finetuning value
+  weight_decay: 1.0e-2
+  grad_clip: 1.0
+  ema_decay: 0.999
+  min_lr_ratio: 0.05
+  batch_size: 16
+  num_copies: 8
+  amp: true
+  compile: true
+  log_interval: 10
+  val_interval: 1000
+  checkpoint_interval: 2500
+  output_dir: mini_simplefold/runs/pdb_crops_monomer_ft
+  init_from: mini_simplefold/runs/pdb_crops_pretrain/best.pt
+  resume: false
