@@ -23,7 +23,8 @@ class _OracleModel(torch.nn.Module):
         self.use_pair_bias = False
 
     def forward(self, esm_tokens, x_t, t, valid, x1_prev=None,
-                segment_ids=None):
+                segment_ids=None, has_prev=None, static_bias=None,
+                residue_index=None):
         v = (self.x1 - x_t) / (1.0 - t[:, None, None]).clamp(min=1e-6)
         return {"velocity": v, "latents": None}
 
@@ -132,7 +133,8 @@ def test_sde_recenters_com_after_every_step():
 
     class _ComAssertModel(_OracleModel):
         def forward(self, esm_tokens, x_t, t, valid, x1_prev=None,
-                    segment_ids=None):
+                    segment_ids=None, has_prev=None, static_bias=None,
+                    residue_index=None):
             com = (x_t * valid[..., None]).sum(1) / valid.sum(1)[:, None]
             assert com.abs().max() < 1e-4, \
                 f"non-zero CoM entering step: {com.abs().max():.2e}"

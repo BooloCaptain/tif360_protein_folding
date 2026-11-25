@@ -39,6 +39,18 @@ class DataConfig:
     # missing fraction <= max_missing_frac is emitted (fallback: the
     # best-coverage window). None disables cropping.
     crop_len: Optional[int] = None
+    # Phase-9 A_aug: variable crop lengths. When > 0 and L > crop_len,
+    # the contiguous window length is sampled UniformInt(crop_len_min,
+    # min(L, crop_len)) instead of fixed crop_len (0 -> fixed crop_len,
+    # backwards compatible).
+    crop_len_min: int = 0
+    # Phase-9 A_aug: spatial (SimpleFold App. A / Boltz-1) crop
+    # probability when L > crop_len: pick a random valid anchor residue
+    # and keep the L_c 3D-nearest valid residues (sequence order
+    # preserved via sorted original indices; segment_ids break at every
+    # non-consecutive index jump; true residue_index is passed to the
+    # pair-bias relative separation and RoPE).
+    spatial_crop_prob: float = 0.0
     # Sample uniformly over ProteinFlow cluster ids (then uniformly a
     # chain inside the cluster) so over-represented families do not
     # dominate gradients.
@@ -61,6 +73,12 @@ class DataConfig:
     # Inductor never sees variable shapes (defaults to true when
     # training.compile: true -- see load_config).
     pad_to_max_len: bool = False
+    # Phase-9 B_afdb: optional SECOND training split (e.g. the leak-
+    # filtered AFDB SwissProt sidecar 'afdb_swissprot_128') mixed into
+    # every batch at ``mix_frac`` (0.5 = 50/50 with the primary split;
+    # cluster-balanced within each side).
+    mix_split: str = ""
+    mix_frac: float = 0.5
 
 
 @dataclass
@@ -111,6 +129,35 @@ class ModelConfig:
     use_plddt_head: bool = True
     plddt_bins: int = 50
     plddt_heads: int = 4
+    # Frozen ESM input width (1280 = ESM2-650M Layer-33, 2560 = ESM2-3B
+    # Layer-36; Phase-9 B_esm3b).
+    esm_dim: int = 1280
+    # Light dropout on the projected ESM token stream (Phase-9 A_aug;
+    # model.dropout covers residual/attention/FFN dropout).
+    esm_dropout: float = 0.0
+    # Phase-9 A_seqpair: 21-dim restype one-hot (20 standard AAs + UNK)
+    # projected Linear(21 -> d) and summed into the ESM token stream
+    # once per unique protein.
+    use_restype: bool = False
+    # Phase-9 A_seqpair: static sequence-pair bias -- project esm_feat
+    # into s_i, s_j (d_sq) + low-rank bilinear a_i, b_j (rank), form
+    # [s_i + s_j, a_i * b_j] -> [B_p, L, L, n_heads] ONCE per unique
+    # protein BEFORE B_c expansion (nearly free at train + inference).
+    use_seq_pair_bias: bool = False
+    seq_pair_dim: int = 64
+    seq_pair_rank: int = 32
+    # Phase-9 B_apc: pretrained ESM2-3B APC contact probabilities
+    # ([L, L] uint8-cached) embedded with 8 Gaussian RBFs over [0, 1] +
+    # raw probability (9 channels) and concatenated into the static
+    # pair feature tensor.
+    use_apc_contacts: bool = False
+    apc_rbf_bins: int = 8
+    # Phase-9 A_selfcond: SO(3)-equivariant self-conditioning. forward()
+    # always accepts fixed-shape x1_prev [B, L, 3] + has_prev [B, 1, 1]
+    # (0.0/1.0) so torch.compile sees zero graph breaks; the previous
+    # clean estimate feeds strictly invariant/chiral 1D features and
+    # RBF + signed-chiral pair channels through ZERO-init projections.
+    use_self_cond: bool = False
 
 
 @dataclass
@@ -196,6 +243,19 @@ class TrainConfig:
     best_metric: str = "val_tm"
     output_dir: str = "mini_simplefold/runs/strict"
     resume: bool = False
+    # Phase-9 equal-WALL-CLOCK ablation budget: stop training after this
+    # many seconds of ACTIVE training time (torch.compile warmup steps
+    # 0-5 and validation passes are EXCLUDED). 0 = step-count budget
+    # only (backwards compatible).
+    max_wall_seconds: int = 0
+    # Wall-clock validation marks (minutes of active training time).
+    val_wall_minutes: List[int] = field(
+        default_factory=lambda: [5, 10, 15, 20])
+    # Equal-STEP validation milestones (logged when reached inside the
+    # wall-clock budget; enables equal-step ROI comparison between
+    # faster and slower rungs).
+    val_step_milestones: List[int] = field(
+        default_factory=lambda: [5000, 10000])
     # Stage-2 finetuning: load the PRETRAINED checkpoint's EMA weights
     # into model + a fresh EMA, but start a FRESH optimizer / cosine
     # scheduler / step counter / best_val_tm (distinct from `resume`).

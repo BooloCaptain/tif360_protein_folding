@@ -224,12 +224,16 @@ def evaluate(cfg: Config, checkpoint_path: Optional[str] = None,
         esm_emb = batch["esm_emb"].view(torch.bfloat16).to(device)
         valid = batch["mask_1d"].to(device)
         with torch.autocast(device_type=device.type, enabled=False):
-            tokens = model.project_esm(esm_emb)
+            tokens = model.project_esm(
+                esm_emb, restype=batch["restype"].to(device), valid=valid)
         want_plddt = model.use_plddt_head
         out = sample(model, tokens, valid, cfg, num_samples=K,
                      sampler=sampler, tau=tau, steps=steps,
                      return_plddt=want_plddt,
-                     segment_ids=batch["segment_ids"].to(device))
+                     segment_ids=batch["segment_ids"].to(device),
+                     apc=batch["apc"].to(device) if "apc" in batch else None,
+                     residue_index=(batch["residue_index"].to(device)
+                                    if "residue_index" in batch else None))
         if want_plddt:
             pred, plddt_logits = out
             plddt_probs = torch.softmax(plddt_logits.float(), dim=-1) \

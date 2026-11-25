@@ -29,7 +29,8 @@ class _OracleModel(torch.nn.Module):
         self.use_pair_bias = False
 
     def forward(self, esm_tokens, x_t, t, valid, x1_prev=None,
-                segment_ids=None):
+                segment_ids=None, has_prev=None, static_bias=None,
+                residue_index=None):
         v = (self.x1 - x_t) / (1.0 - t[:, None, None]).clamp(min=1e-6)
         return {"velocity": v, "latents": None}
 

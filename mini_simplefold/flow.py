@@ -391,15 +391,24 @@ def plddt_ce_loss(plddt_logits: torch.Tensor, pred_ang: torch.Tensor,
 def build_multicopy_batch(model: MiniSimpleFoldDiT, coords: torch.Tensor,
                           valid: torch.Tensor, esm_emb: torch.Tensor,
                           cfg, generator: Optional[torch.Generator] = None,
+                          restype: Optional[torch.Tensor] = None,
+                          apc: Optional[torch.Tensor] = None,
+                          residue_index: Optional[torch.Tensor] = None,
                           ) -> Dict[str, torch.Tensor]:
     """Expand B_p proteins into B_p * B_c independent flow copies.
 
     coords: [B_p, L, 3] fp32 Angstrom (zeroed at invalid residues);
-    valid: [B_p, L]; esm_emb: [B_p, L, 1280] (bf16 bits or float).
+    valid: [B_p, L]; esm_emb: [B_p, L, esm_dim] (bf16 bits or float);
+    restype: [B_p, L] long (model.use_restype); apc: [B_p, L, L]
+    probabilities (model.use_apc_contacts); residue_index: [B_p, L] long
+    TRUE sequence positions (spatial crops).
 
-    Returns dict with x1, eps, t, x_t, v_target, esm_tokens -- all
-    [B_p * B_c, ...]. Static ESM tokens are computed ONCE on [B_p] and
-    repeat-expanded (bit-identical across copies by construction).
+    Returns dict with x1, eps, t, x_t, v_target, esm_tokens,
+    static_bias, residue_index -- all [B_p * B_c, ...]. Static ESM
+    tokens AND the static sequence/APC pair bias are computed ONCE on
+    [B_p] and repeat-expanded (bit-identical across copies by
+    construction; the pair bias never re-runs per copy or per SDE
+    step).
     """
     fl = cfg.flow
     device = coords.device
@@ -413,11 +422,24 @@ def build_multicopy_batch(model: MiniSimpleFoldDiT, coords: torch.Tensor,
                                        posinf=0.0, neginf=0.0), valid)
         x1 = x1 / cfg.data.coord_scale
 
-        # Static ESM projection: once per unique protein, then expand.
-        esm_tokens = model.project_esm(esm_emb)               # [B_p, L, d]
+        # Static ESM projection (+ restype one-hot): once per unique
+        # protein, then expand.
+        esm_tokens = model.project_esm(esm_emb, restype=restype,
+                                       valid=valid)          # [B_p, L, d]
+        # Static sequence/APC pair bias: ONCE per unique protein
+        # [B_p, H, L, L] BEFORE B_c expansion (Phase-9 A_seqpair/B_apc).
+        # Static sequence/APC pair bias: ONCE per unique protein
+        # [B_p, H, L, L] BEFORE B_c expansion (Phase-9 A_seqpair/B_apc).
+        compute_bias = getattr(model, "compute_static_pair_bias", None)
+        static_bias = (compute_bias(esm_tokens, valid, apc)
+                       if compute_bias is not None else None)
         esm_tokens = esm_tokens.repeat_interleave(B_c, dim=0)  # [B, L, d]
+        if static_bias is not None:
+            static_bias = static_bias.repeat_interleave(B_c, dim=0)
         valid = valid.float()
         valid_exp = valid.repeat_interleave(B_c, dim=0)
+        ridx_exp = (residue_index.repeat_interleave(B_c, dim=0)
+                    if residue_index is not None else None)
         # Expand x1 to copies BEFORE the per-copy rotation.
         x1 = x1.repeat_interleave(B_c, dim=0)                # [B, L, 3]
 
@@ -440,7 +462,8 @@ def build_multicopy_batch(model: MiniSimpleFoldDiT, coords: torch.Tensor,
 
     return {"x1": x1, "eps": eps, "t": t, "x_t": x_t,
             "v_target": v_target, "esm_tokens": esm_tokens,
-            "valid": valid_exp}
+            "valid": valid_exp, "static_bias": static_bias,
+            "residue_index": ridx_exp}
 
 
 # ---------------------------------------------------------------------------
@@ -466,14 +489,42 @@ def training_step(model: MiniSimpleFoldDiT, batch: Dict[str, torch.Tensor],
     seg_exp = (segment_ids.repeat_interleave(B_c, dim=0)
                if segment_ids is not None else None)
 
-    # Optional self-conditioning (default off: strict SimpleFold). The
-    # previous estimate is the 1-step clean estimate x1_prev = x_t +
-    # (1 - t) v_prev, embedded by the parallel Fourier encoder.
+    # Optional SO(3)-equivariant self-conditioning (Phase-9
+    # A_selfcond; default off). With probability self_cond_prob, run a
+    # torch.no_grad() first pass with has_prev = 0, form the detached
+    # zero-CoM masked clean estimate x1_prev = x_t + (1 - t) v, and
+    # pass it with has_prev = 1 into the grad-enabled second pass.
+    # FIXED shapes are always passed when use_self_cond (zeros +
+    # has_prev = 0 on the skipped steps) so torch.compile never sees
+    # a graph break.
     x1_prev = None
+    has_prev = None
     if fl.self_cond_prob > 0.0 and model.training:
+        B = valid.shape[0]
         coin = (torch.rand((), device=device, generator=generator)
                 if generator is not None else torch.rand(()))
-        if float(coin) < fl.self_cond_prob:
+        model_self_cond = bool(getattr(model, "use_self_cond", False))
+        use_prev = model_self_cond and float(coin) < fl.self_cond_prob
+        if model_self_cond:
+            if use_prev:
+                with torch.no_grad():
+                    out_prev = model(batch["esm_tokens"],
+                                     batch["x_t"].detach(), t, valid,
+                                     x1_prev=torch.zeros_like(batch["x_t"]),
+                                     has_prev=valid.new_zeros(B, 1, 1),
+                                     segment_ids=seg_exp,
+                                     static_bias=batch.get("static_bias"),
+                                     residue_index=batch.get("residue_index"))
+                v_prev = out_prev["velocity"].detach()
+                x1_prev = zero_com(batch["x_t"].detach()
+                                   + (1.0 - t[:, None, None]) * v_prev,
+                                   valid)
+                has_prev = valid.new_ones(B, 1, 1)
+            else:
+                x1_prev = torch.zeros_like(batch["x_t"])
+                has_prev = valid.new_zeros(B, 1, 1)
+        elif float(coin) < fl.self_cond_prob:
+            # Legacy non-SO(3) Fourier self-conditioning path.
             with torch.no_grad():
                 out_prev = model(batch["esm_tokens"], batch["x_t"].detach(),
                                  t, valid, segment_ids=seg_exp)
@@ -485,7 +536,10 @@ def training_step(model: MiniSimpleFoldDiT, batch: Dict[str, torch.Tensor],
     with torch.autocast(device_type=device.type, dtype=torch.bfloat16,
                         enabled=use_amp):
         out = model(batch["esm_tokens"], batch["x_t"], t, valid,
-                    x1_prev=x1_prev, segment_ids=seg_exp)
+                    x1_prev=x1_prev, has_prev=has_prev,
+                    segment_ids=seg_exp,
+                    static_bias=batch.get("static_bias"),
+                    residue_index=batch.get("residue_index"))
     v_pred = out["velocity"]
 
     # ---------------- fp32 loss island ----------------
@@ -603,11 +657,16 @@ def sample(model: MiniSimpleFoldDiT, esm_tokens: torch.Tensor,
            steps: Optional[int] = None, eta: Optional[float] = None,
            generator: Optional[torch.Generator] = None,
            return_plddt: bool = False,
-           segment_ids: Optional[torch.Tensor] = None):
+           segment_ids: Optional[torch.Tensor] = None,
+           restype: Optional[torch.Tensor] = None,
+           apc: Optional[torch.Tensor] = None,
+           residue_index: Optional[torch.Tensor] = None):
     """Batched K-sample generation -> [B, K, L, 3] Angstrom coordinates.
 
     Static ESM tokens are computed by the caller ONCE per protein; all
     B * K trajectories run in parallel (fast aleatoric/epistemic eval).
+    The static sequence/APC pair bias is likewise computed ONCE per
+    protein here (BEFORE the K expansion and the sampling loop).
     Padded rows are exactly zero. With ``return_plddt`` (pLDDT head
     enabled), also returns the final-step 50-bin logits
     [B, K, L, bins] for confidence calibration.
@@ -626,6 +685,14 @@ def sample(model: MiniSimpleFoldDiT, esm_tokens: torch.Tensor,
     valid_exp = valid.float().repeat_interleave(K, dim=0)
     seg_exp = (segment_ids.repeat_interleave(K, dim=0)
                if segment_ids is not None else None)
+    ridx_exp = (residue_index.repeat_interleave(K, dim=0)
+                if residue_index is not None else None)
+    compute_bias = getattr(model, "compute_static_pair_bias", None)
+    static_bias = (compute_bias(esm_tokens, valid, apc)
+                   if compute_bias is not None else None)
+    if static_bias is not None:
+        static_bias = static_bias.repeat_interleave(K, dim=0)
+    model_self_cond = bool(getattr(model, "use_self_cond", False))
 
     with torch.autocast(device_type=device.type, enabled=False):
         x = torch.randn(B, L, 3, device=device, generator=generator)
@@ -634,6 +701,12 @@ def sample(model: MiniSimpleFoldDiT, esm_tokens: torch.Tensor,
                             fl.sample_grid_power, device=device)
         use_amp = device.type == "cuda" and cfg.training.amp
         x1_prev = None
+        has_prev = None
+        if fl.self_cond_prob > 0.0 and model_self_cond:
+            # Fixed shapes at EVERY step (zeros + has_prev = 0 on k = 0)
+            # -> zero torch.compile graph breaks.
+            x1_prev = torch.zeros_like(x)
+            has_prev = valid_exp.new_zeros(B, 1, 1)
         plddt_logits = None
         for k in range(K_steps):
             t_val = float(grid[k])
@@ -641,7 +714,9 @@ def sample(model: MiniSimpleFoldDiT, esm_tokens: torch.Tensor,
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16,
                                  enabled=use_amp):
                 out = model(tokens, x, t, valid_exp, x1_prev=x1_prev,
-                            segment_ids=seg_exp)
+                            has_prev=has_prev, segment_ids=seg_exp,
+                            static_bias=static_bias,
+                            residue_index=ridx_exp)
             v = out["velocity"].float()
             dt = float(grid[k + 1] - grid[k])
             final = (k == K_steps - 1)
@@ -670,7 +745,14 @@ def sample(model: MiniSimpleFoldDiT, esm_tokens: torch.Tensor,
             # sampler step (SimpleFold C.3); also zeroes padded rows.
             x = zero_com(x, valid_exp)
             if fl.self_cond_prob > 0.0:
-                x1_prev = (x + (1.0 - t_val) * v).detach()
+                if model_self_cond:
+                    # SO(3)-equivariant self-conditioning: feed the
+                    # previous step's zero-CoM clean estimate
+                    # (has_prev = 1 for k >= 1).
+                    x1_prev = zero_com(x + (1.0 - t_val) * v, valid_exp)
+                    has_prev = valid_exp.new_ones(B, 1, 1)
+                else:
+                    x1_prev = (x + (1.0 - t_val) * v).detach()
             if return_plddt and final and model.use_plddt_head:
                 plddt_logits = out["plddt_logits"].float()
 

@@ -76,11 +76,15 @@ def _plddt_step(model: MiniSimpleFoldDiT, plddt: PLddtTransformer,
     coords = batch["coords"].to(device)
     seg = batch["segment_ids"].to(device)
     with torch.autocast(device_type=device.type, enabled=False):
-        tokens = model.project_esm(esm_emb)
+        tokens = model.project_esm(esm_emb, restype=batch["restype"].to(device),
+                                   valid=valid)
     with torch.no_grad():
         pred = sample(model, tokens, valid, cfg, num_samples=1,
                       tau=cfg.plddt.tau, steps=cfg.plddt.sample_steps,
-                      generator=generator, segment_ids=seg)[:, 0]
+                      generator=generator, segment_ids=seg,
+                      apc=batch["apc"].to(device) if "apc" in batch else None,
+                      residue_index=(batch["residue_index"].to(device)
+                                     if "residue_index" in batch else None))[:, 0]
     with torch.autocast(device_type=device.type, enabled=False):
         true_lr = per_residue_lddt(pred, coords.float(), valid)
         target_bins = plddt_bins(true_lr, cfg.model.plddt_bins)
