@@ -1,0 +1,25 @@
+# Phase-9 Step-3 extraction config: valid + test monomer pools for the
+# ESM2-3B Layer-36 + uint8 APC cache (matches the Phase-8 650M pool
+# filters: short monomers 30..128, so valid -> 134 unique / test -> 186
+# unique sequences).
+data:
+  train_split: train
+  val_split: valid
+  eval_split: test
+  min_len: 30
+  max_len: 128
+  monomers_only: true
+  max_missing_frac: 0.10
+  parsed_dir: mini_simplefold/parsed
+
+cache:
+  enabled: true
+  dir: /mnt/d/mini_simplefold_cache_3b
+  split: valid
+
+model:
+  use_plddt_head: false
+
+training:
+  seed: 42
+  output_dir: mini_simplefold/runs/phase9_ablations/valid_test_extract

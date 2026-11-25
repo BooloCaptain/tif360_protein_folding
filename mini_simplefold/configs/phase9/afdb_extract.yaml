@@ -1,0 +1,24 @@
+# Phase-9 Step-3 extraction config: AFDB SwissProt short monomers
+# (leak-filtered sidecar 'afdb_swissprot_128', 16,098 unique) for the
+# ESM2-3B Layer-36 + uint8 APC dedup pool cache.
+data:
+  train_split: afdb_swissprot_128
+  val_split: valid
+  eval_split: test
+  min_len: 30
+  max_len: 128
+  monomers_only: true
+  max_missing_frac: 0.10
+  parsed_dir: mini_simplefold/parsed
+
+cache:
+  enabled: true
+  dir: /mnt/d/mini_simplefold_cache_3b
+  split: afdb_swissprot_128
+
+model:
+  use_plddt_head: false
+
+training:
+  seed: 42
+  output_dir: mini_simplefold/runs/phase9_ablations/afdb_extract
