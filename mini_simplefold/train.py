@@ -42,7 +42,8 @@ from lora_baseline.data.trunk_cache import sequence_checksum
 
 from .config import Config, load_config
 from .data import (
-    ProteinFlowMonomerDataset, build_train_loader, build_val_loader,
+    MixedTrainDataset, ProteinFlowMonomerDataset, build_train_loader,
+    build_val_loader,
 )
 from .cache_esm import DedupLayer33CacheReader, Layer33CacheReader, \
     open_cache_reader
@@ -207,13 +208,19 @@ def validate_sampled(model, loader, cfg: Config, device,
             esm_emb = batch["esm_emb"].view(torch.bfloat16).to(device)
             valid = batch["mask_1d"].to(device)
             coords = batch["coords"].to(device)
+            restype = batch["restype"].to(device)
+            ridx = batch.get("residue_index")
+            ridx = ridx.to(device) if ridx is not None else None
+            apc = batch["apc"].to(device) if "apc" in batch else None
             with torch.autocast(device_type=device.type, enabled=False):
-                tokens = model.project_esm(esm_emb)
+                tokens = model.project_esm(esm_emb, restype=restype,
+                                           valid=valid)
             want_plddt = model.use_plddt_head
             out = sample(model, tokens, valid, cfg, num_samples=1,
                           steps=cfg.flow.val_sample_steps,
                           generator=g, return_plddt=want_plddt,
-                          segment_ids=batch["segment_ids"].to(device))
+                          segment_ids=batch["segment_ids"].to(device),
+                          apc=apc, residue_index=ridx)
             if want_plddt:
                 pred, plddt_logits = out
             else:
@@ -455,6 +462,15 @@ def attach_cache(dataset: ProteinFlowMonomerDataset, cfg: Config,
 def make_datasets(cfg: Config, cache_dir: Optional[str] = None):
     train_ds = ProteinFlowMonomerDataset(cfg, cfg.data.train_split)
     train_ds = attach_cache(train_ds, cfg, cfg.data.train_split, cache_dir)
+    # Phase-9 B_afdb: optional second training split (leak-filtered
+    # AFDB SwissProt sidecar) mixed into every batch at data.mix_frac.
+    if getattr(cfg.data, "mix_split", ""):
+        mix_ds = ProteinFlowMonomerDataset(cfg, cfg.data.mix_split)
+        mix_ds = attach_cache(mix_ds, cfg, cfg.data.mix_split, cache_dir)
+        train_ds = MixedTrainDataset(train_ds, mix_ds)
+        print(f"[DATA] mixed training: {cfg.data.train_split} + "
+              f"{cfg.data.mix_split} (frac "
+              f"{float(getattr(cfg.data, 'mix_frac', 0.5)):.2f}).")
     # Deterministic crops on validation so val_tm drives best.pt
     # reproducibly.
     val_ds = ProteinFlowMonomerDataset(cfg, cfg.data.val_split,
@@ -533,6 +549,13 @@ def train(cfg: Config, cache_dir: Optional[str] = None) -> Path:
     if cfg.training.compile:
         try:
             run_model = torch.compile(model)
+            # Compile the static sequence/APC pair-bias encoder as well
+            # (parameters SHARED with the uncompiled module -> EMA /
+            # state_dict keys unaffected): eager per-step launches of
+            # the RBF/head/mask chain stalled the GPU after the old
+            # p.max() sync (measured ~30 ms/step).
+            if hasattr(model, "static_pair"):
+                model._compiled_static_pair = torch.compile(model.static_pair)
             print("[TRAIN] torch.compile enabled (DiT forward; "
                   "checkpoints saved from the uncompiled module).")
         except Exception as e:      # ROCm/Triton issues: report, don't crash
@@ -549,7 +572,8 @@ def train(cfg: Config, cache_dir: Optional[str] = None) -> Path:
 
     train_logger = CsvLogger(
         str(out_dir / "train_metrics.csv"),
-        ["step", "tokens", "tok_s", "peak_vram_gb", "loss", "grad_norm",
+        ["step", "tokens", "tok_s", "peak_vram_gb", "active_train_s",
+         "ms_per_step", "data_ms_per_step", "loss", "grad_norm",
          "loss_vel", "loss_lddt", "loss_chiral", "loss_bond", "loss_clash",
          "loss_plddt", "t_mean", "lr"],
         append=cfg.training.resume)
@@ -582,7 +606,17 @@ def train(cfg: Config, cache_dir: Optional[str] = None) -> Path:
 
     t_start = time.time()
     time_acc = 0.0
+    data_wait_acc = 0.0
     steps_since_log = 0
+    # Phase-9 equal-WALL-CLOCK budget: active training GPU time only
+    # (torch.compile warmup steps 0-5 and validation passes EXCLUDED).
+    max_wall = int(getattr(cfg.training, "max_wall_seconds", 0) or 0)
+    wall_marks = ([m * 60 for m in cfg.training.val_wall_minutes]
+                  if max_wall > 0 else [])
+    step_marks = (list(cfg.training.val_step_milestones)
+                 if max_wall > 0 else [])
+    active_train_s = 0.0
+    COMPILE_WARMUP_STEPS = 5
     # On-GPU accumulators: the hot path NEVER syncs the host.
     tok_acc = torch.zeros((), device=device)
     zero = torch.zeros((), device=device)
@@ -606,13 +640,27 @@ def train(cfg: Config, cache_dir: Optional[str] = None) -> Path:
                 "loss_bond", "loss_clash", "loss_plddt", "t_mean")
 
     while step < cfg.training.total_steps:
+        # Honest per-step timing (Phase-9 Step-1 fix): with async
+        # kernel launches the host runs AHEAD of the GPU (measured ~2x
+        # on this ROCm stack), so a host-only clock undercounts the true
+        # training wall time (A_opt: 26,030 steps x ~94 ms true = 2,447 s
+        # under a 1,200 s budget). A torch.cuda.synchronize() at the
+        # step boundary drains the GPU queue -> active_train_s measures
+        # TRUE wall time; t_data isolates the DataLoader wait + H2D.
+        t_step0 = time.time()
         batch = to_device(next_batch())
+        t_data = time.time() - t_step0
         esm_emb = batch["esm_emb"].view(torch.bfloat16)
         coords = batch["coords"]
         valid = batch["mask_1d"]
 
         # Multi-copy expansion: B_p proteins -> B_p * B_c flow copies.
-        mc = build_multicopy_batch(run_model, coords, valid, esm_emb, cfg)
+        # Static restype/APC/residue_index inputs ride along (Phase-9).
+        mc = build_multicopy_batch(
+            run_model, coords, valid, esm_emb, cfg,
+            restype=batch["restype"],
+            apc=batch.get("apc"),
+            residue_index=batch.get("residue_index"))
         out = training_step(run_model, mc, coords, batch["segment_ids"], cfg)
         loss = out["loss"]
 
@@ -624,6 +672,15 @@ def train(cfg: Config, cache_dir: Optional[str] = None) -> Path:
         scheduler.step()
         ema.update(model, step)
 
+        # Drain the GPU queue: the step is DONE when its kernels are.
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        step_wall = time.time() - t_step0
+        # Active training time (compile warmup steps 0-5 excluded).
+        if step >= COMPILE_WARMUP_STEPS:
+            active_train_s += step_wall
+            data_wait_acc += t_data
+
         # ---- on-GPU accumulation: no host sync on non-logging steps ----
         tok_acc = tok_acc + valid.sum() * cfg.training.num_copies
         with torch.no_grad():
@@ -633,8 +690,7 @@ def train(cfg: Config, cache_dir: Optional[str] = None) -> Path:
                 if k in out:
                     acc[k] = acc.get(k, zero) + out[k]
         steps_since_log += 1
-        time_acc += time.time() - t_start
-        t_start = time.time()
+        time_acc += step_wall
 
         if (step + 1) % cfg.training.log_interval == 0:
             n_tok = int(tok_acc.item())
@@ -646,21 +702,43 @@ def train(cfg: Config, cache_dir: Optional[str] = None) -> Path:
                    if not bool(torch.isfinite(v))}
             assert not bad, f"non-finite loss/grad at step {step + 1}: {bad}"
             row = {"step": step + 1, "tokens": n_tok,
-                   "tok_s": round(tok_s, 1), "peak_vram_gb": round(peak, 2)}
+                   "tok_s": round(tok_s, 1), "peak_vram_gb": round(peak, 2),
+                   "active_train_s": round(active_train_s, 1),
+                   "ms_per_step": round(1000.0 * time_acc
+                                        / max(steps_since_log, 1), 2),
+                   "data_ms_per_step": round(1000.0 * data_wait_acc
+                                              / max(steps_since_log, 1), 2)}
             for k in LOG_KEYS:
                 if k in acc:
                     row[k] = round(float(acc[k].item()) / steps_since_log, 5)
             row["lr"] = scheduler.get_last_lr()[0]
             train_logger.log(row)
             print(f"[TRAIN] step {step + 1}/{cfg.training.total_steps} "
-                  f"loss {row['loss']:.4f} tok/s {tok_s:.0f}")
+                  f"loss {row['loss']:.4f} tok/s {tok_s:.0f} "
+                  f"active {active_train_s:.0f}s "
+                  f"data {row['data_ms_per_step']:.0f}ms")
             tok_acc = torch.zeros((), device=device)
             acc = {}
             steps_since_log = 0
             time_acc = 0.0
+            data_wait_acc = 0.0
 
-        if (step + 1) % cfg.training.val_interval == 0 or \
-                (step + 1) == cfg.training.total_steps:
+        do_val = ((step + 1) % cfg.training.val_interval == 0
+                  or (step + 1) == cfg.training.total_steps)
+        val_tag = ""
+        if max_wall > 0:
+            # Equal-STEP milestone validation (equal-step ROI columns).
+            if (step + 1) in step_marks:
+                do_val = True
+                val_tag = f" stepmark={step + 1}"
+            # Equal-WALL-CLOCK milestone validation (5/10/15/20 min of
+            # ACTIVE training time, compile warmup + validation
+            # excluded).
+            elif wall_marks and active_train_s >= wall_marks[0]:
+                do_val = True
+                val_tag = f" wallmark={wall_marks[0] // 60}min"
+                wall_marks = wall_marks[1:]
+        if do_val:
             eval_model = build_ema_eval_model(model, ema, device)
             val_metrics = validate_sampled(eval_model, val_loader, cfg, device,
                                            max_proteins=cfg.data.val_max_proteins,
@@ -668,7 +746,8 @@ def train(cfg: Config, cache_dir: Optional[str] = None) -> Path:
             val_metrics["step"] = step + 1
             val_logger.log({k: (round(v, 4) if isinstance(v, float) else v)
                             for k, v in val_metrics.items()})
-            print(f"[VAL] step {step + 1}: " +
+            print(f"[VAL] step {step + 1} (active {active_train_s:.0f}s"
+                  f"{val_tag}): " +
                   " ".join(f"{k}={v:.3f}" for k, v in val_metrics.items()
                            if isinstance(v, float)))
             # Release eval-time transient blocks so the training allocator
@@ -691,6 +770,13 @@ def train(cfg: Config, cache_dir: Optional[str] = None) -> Path:
                                    step + 1, tokens_seen, best_tm)
 
         step += 1
+
+        # Phase-9 equal-wall-clock budget exhausted -> stop (the final
+        # validation at the last wall mark has already run).
+        if max_wall > 0 and active_train_s >= max_wall:
+            print(f"[TRAIN] max_wall_seconds={max_wall} reached at step "
+                  f"{step} (active {active_train_s:.0f}s); stopping.")
+            break
 
     tokens_seen += int(tok_acc.item())
     save_resume_checkpoint(last_path, model, ema, opt, scheduler, step,
