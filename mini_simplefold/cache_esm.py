@@ -43,6 +43,14 @@ ESM2_REPR_LAYER = 33          # final layer of esm2_t33_650M
 CACHE_FORMAT = "esm2-650m-layer33-bf16-int16"
 DEDUP_CACHE_FORMAT = "esm2-650m-layer33-bf16-int16-dedup-v1"
 
+# Phase-9 B_esm3b / B_apc: frozen ESM2-3B Layer-36 embeddings
+# ([L, 2560] bf16 int16-view) + pretrained contact-head APC contact
+# probabilities ([L, L] uint8, round(clamp(p, 0, 1) * 255)) extracted
+# in a SINGLE forward pass per unique sequence.
+ESM3B_REPR_LAYER = 36          # final layer of esm2_t36_3B_UR50D
+ESM3B_EMBED_DIM = 2560
+DEDUP_3B_CACHE_FORMAT = "esm2-3b-layer36-bf16-int16-dedup-apc-uint8-v1"
+
 
 # ---------------------------------------------------------------------------
 # Writer / reader (same protocol as lora_baseline trunk_cache)
@@ -208,7 +216,10 @@ class DedupLayer33CacheWriter:
 class DedupLayer33CacheReader:
     """Lazy memmap reader keyed by seq_sha1 (checksum-verified pools)."""
 
-    def __init__(self, cache_dir: str, pool: str):
+    EXPECTED_FORMAT = DEDUP_CACHE_FORMAT
+
+    def __init__(self, cache_dir: str, pool: str,
+                 expected_format: Optional[str] = None):
         self.cache_dir = Path(cache_dir)
         self.pool = pool
         self.bin_path = self.cache_dir / f"{pool}.bin"
@@ -220,11 +231,13 @@ class DedupLayer33CacheReader:
                 f"--pool {pool} --cache-dir {cache_dir}")
         with open(self.meta_path) as fh:
             self.meta = json.load(fh)
-        if self.meta.get("format") != DEDUP_CACHE_FORMAT:
+        fmt = expected_format or self.EXPECTED_FORMAT
+        if self.meta.get("format") != fmt:
             raise ValueError(
-                f"Cache format mismatch: expected {DEDUP_CACHE_FORMAT}, "
+                f"Cache format mismatch: expected {fmt}, "
                 f"got {self.meta.get('format')}")
         self._entries = self.meta["entries"]
+        self.embed_dim = int(self.meta.get("embed_dim", EMBED_DIM))
         self._mmap: Optional[np.memmap] = None
 
     @property
@@ -240,25 +253,28 @@ class DedupLayer33CacheReader:
         return self._mmap
 
     def rows(self, sha1: str) -> np.ndarray:
-        """[L, 1280] bf16-bit rows for the unique sequence ``sha1``."""
+        """[L, embed_dim] bf16-bit rows for the unique sequence ``sha1``."""
         entry = self._entries.get(sha1)
         if entry is None:
             raise KeyError(
                 f"seq_sha1 {sha1[:8]}... not in dedup cache '{self.pool}'")
         offset, length = int(entry[0]), int(entry[1])
         mmap = self._open()
-        block = mmap[offset * EMBED_DIM: (offset + length) * EMBED_DIM]
-        return block.reshape(length, EMBED_DIM).view(np.uint16)
+        block = mmap[offset * self.embed_dim:
+                     (offset + length) * self.embed_dim]
+        return block.reshape(length, self.embed_dim).view(np.uint16)
 
 
 def open_cache_reader(cache_dir: str, name: str):
-    """Sniff the meta format -> positional or dedup reader."""
+    """Sniff the meta format -> positional, dedup, or dedup-3B reader."""
     meta_path = Path(cache_dir) / f"{name}.meta.json"
     if not meta_path.exists():
         raise FileNotFoundError(
             f"Layer-33 cache '{name}' not found in '{cache_dir}'.")
     with open(meta_path) as fh:
         fmt = json.load(fh).get("format")
+    if fmt == DEDUP_3B_CACHE_FORMAT:
+        return DedupESM3BCacheReader(cache_dir, name)
     if fmt == DEDUP_CACHE_FORMAT:
         return DedupLayer33CacheReader(cache_dir, name)
     return Layer33CacheReader(cache_dir, name)
@@ -275,6 +291,295 @@ def load_esm2_650m(device: torch.device):
     for p in model.parameters():
         p.requires_grad_(False)
     return model, alphabet
+
+
+# ---------------------------------------------------------------------------
+# ESM-2 3B + APC contacts (Phase-9 B_esm3b / B_apc)
+# ---------------------------------------------------------------------------
+class DedupESM3BCacheWriter:
+    """Streams UNIQUE-sequence ESM2-3B rows + uint8 APC maps.
+
+    Two flat memmaps per pool: ``{pool}.bin`` ([L, 2560] bf16 rows,
+    int16-view) and ``{pool}.apc.bin`` ([L, L] uint8 contact maps,
+    round(clamp(p, 0, 1) * 255)). ``meta["entries"]`` maps
+    seq_sha1 -> [emb_row_offset, length, apc_byte_offset].
+    """
+
+    def __init__(self, cache_dir: str, pool: str):
+        self.cache_dir = Path(cache_dir)
+        self.pool = pool
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.bin_path = self.cache_dir / f"{pool}.bin"
+        self.apc_bin_path = self.cache_dir / f"{pool}.apc.bin"
+        self.meta_path = self.cache_dir / f"{pool}.meta.json"
+        self._fh = open(self.cache_dir / f"{pool}.bin.tmp", "wb")
+        self._fh_apc = open(self.cache_dir / f"{pool}.apc.bin.tmp", "wb")
+        self._row_cursor = 0
+        self._apc_cursor = 0
+        self._entries: dict = {}
+
+    def append(self, sha1: str, hidden: torch.Tensor,
+               contacts: torch.Tensor) -> None:
+        if sha1 in self._entries:
+            raise ValueError(f"duplicate seq_sha1 appended: {sha1[:8]}...")
+        if hidden.ndim != 2 or hidden.shape[1] != ESM3B_EMBED_DIM:
+            raise ValueError(
+                f"hidden must be [L, {ESM3B_EMBED_DIM}], "
+                f"got {tuple(hidden.shape)}")
+        L = int(hidden.shape[0])
+        if tuple(contacts.shape) != (L, L):
+            raise ValueError(
+                f"contacts must be [L, L] = ({L}, {L}), "
+                f"got {tuple(contacts.shape)}")
+        rows = hidden.detach().to(torch.bfloat16).contiguous() \
+            .view(torch.int16)
+        self._fh.write(rows.cpu().numpy().tobytes())
+        apc = torch.clamp(contacts.detach().float(), 0.0, 1.0)
+        apc = torch.round(apc * 255.0).to(torch.uint8)
+        self._fh_apc.write(apc.cpu().numpy().tobytes())
+        self._entries[sha1] = [self._row_cursor, L, self._apc_cursor]
+        self._row_cursor += L
+        self._apc_cursor += L * L
+
+    def finalize(self, extra_meta: Optional[dict] = None) -> None:
+        self._fh.close()
+        self._fh_apc.close()
+        os.replace(self.cache_dir / f"{self.pool}.bin.tmp", self.bin_path)
+        os.replace(self.cache_dir / f"{self.pool}.apc.bin.tmp",
+                   self.apc_bin_path)
+        meta = {
+            "format": DEDUP_3B_CACHE_FORMAT,
+            "embed_dim": ESM3B_EMBED_DIM,
+            "dtype": "bfloat16",
+            "storage": "int16-memmap",
+            "layer": ESM3B_REPR_LAYER,
+            "pool": self.pool,
+            "apc_storage": "uint8-memmap",
+            "apc_quant": "round(clamp(p,0,1)*255)",
+            "num_unique": len(self._entries),
+            "total_rows": self._row_cursor,
+            "total_apc_bytes": self._apc_cursor,
+            "entries": self._entries,
+        }
+        if extra_meta:
+            meta.update(extra_meta)
+        tmp_meta = self.cache_dir / f"{self.pool}.meta.json.tmp"
+        with open(tmp_meta, "w") as fh:
+            json.dump(meta, fh)
+        os.replace(tmp_meta, self.meta_path)       # atomic rename
+
+
+class DedupESM3BCacheReader(DedupLayer33CacheReader):
+    """sha1-keyed ESM2-3B Layer-36 + uint8 APC reader (Phase-9)."""
+
+    EXPECTED_FORMAT = DEDUP_3B_CACHE_FORMAT
+
+    def __init__(self, cache_dir: str, pool: str):
+        super().__init__(cache_dir, pool, expected_format=DEDUP_3B_CACHE_FORMAT)
+        self.apc_bin_path = self.cache_dir / f"{pool}.apc.bin"
+        if not self.apc_bin_path.exists():
+            raise FileNotFoundError(
+                f"APC sidecar missing for pool '{pool}' in '{cache_dir}'.")
+        self._apc_mmap: Optional[np.memmap] = None
+
+    def _open_apc(self) -> np.memmap:
+        if self._apc_mmap is None:
+            self._apc_mmap = np.memmap(self.apc_bin_path, dtype=np.uint8,
+                                        mode="r")
+        return self._apc_mmap
+
+    def apc(self, sha1: str) -> np.ndarray:
+        """[L, L] uint8 APC contact map for the unique sequence ``sha1``."""
+        entry = self._entries.get(sha1)
+        if entry is None:
+            raise KeyError(
+                f"seq_sha1 {sha1[:8]}... not in dedup cache '{self.pool}'")
+        _, length, apc_off = int(entry[0]), int(entry[1]), int(entry[2])
+        mmap = self._open_apc()
+        block = mmap[apc_off: apc_off + length * length]
+        return block.reshape(length, length)
+
+
+def load_esm2_3b(device: torch.device):
+    """Frozen ESM-2 3B (torch-hub cache; ~11 GB download on first use).
+
+    Weights are cast to bf16 (spec: 'bf16 offline') -- 5.6 GiB instead
+    of 11.2 GiB on the 16 GB RX 9070 XT; the cached representations
+    are stored bf16 anyway, so no precision is lost relative to the
+    cache format.
+    """
+    import esm
+    model, alphabet = esm.pretrained.esm2_t36_3B_UR50D()
+    model = model.eval().to(device=device, dtype=torch.bfloat16)
+    for p in model.parameters():
+        p.requires_grad_(False)
+    return model, alphabet
+
+
+@torch.inference_mode()
+def _extract_batch_3b(model, seqs: List[str], device: torch.device):
+    """Layer-36 reps + pretrained contact-head APC maps, ONE forward pass.
+
+    Returns ([L, 2560] fp32 each, [L, L] fp32 contact probabilities).
+    """
+    tokens, _ = _tokens_for_batch(model, seqs, device)
+    use_amp = device.type == "cuda"
+    with torch.autocast(device_type=device.type, dtype=torch.bfloat16,
+                         enabled=use_amp):
+        out = model(tokens, repr_layers=[ESM3B_REPR_LAYER],
+                    return_contacts=True)
+    reps = out["representations"][ESM3B_REPR_LAYER].float()
+    # fair-esm's ContactPredictionHead returns contacts ALREADY
+    # BOS/EOS-stripped [B, L, L] (unlike the representations, which
+    # carry the special-token rows and need the [1:1+L] slice).
+    contacts = out["contacts"].float().clamp(0.0, 1.0)
+    return ([reps[b, 1: 1 + len(s)] for b, s in enumerate(seqs)],
+            [contacts[b, : len(s), : len(s)]
+             for b, s in enumerate(seqs)])
+
+
+def _pack_batches_3b(lengths: List[int]) -> List[List[int]]:
+    """Length-bucketed batches for ESM2-3B + contacts (16 GB VRAM):
+
+    L <= 128: bs <= 16 | 129..256: bs <= 4 | 257..384: bs <= 2 |
+    L > 384: bs = 1. Length-sorted so shapes recur.
+    """
+    order = sorted(range(len(lengths)), key=lambda i: lengths[i])
+    batches, cur = [], []
+
+    def bs_cap(L):
+        if L <= 128:
+            return 16
+        if L <= 256:
+            return 4
+        if L <= 384:
+            return 2
+        return 1
+
+    for i in order:
+        L = lengths[i]
+        if cur and (len(cur) >= bs_cap(max(L, lengths[cur[0]]))
+                    or max(L, lengths[cur[0]]) > 384):
+            batches.append(cur)
+            cur = [i]
+        else:
+            cur.append(i)
+    if cur:
+        batches.append(cur)
+    return batches
+
+
+def extract_pool_3b(model, cfg, split: str, pool: str,
+                    device: torch.device,
+                    cache_dir: Optional[str] = None,
+                    probe: Optional[int] = None,
+                    max_len_cap: Optional[int] = None,
+                    overwrite: bool = False) -> Optional[dict]:
+    """Extract ONE sequence-deduplicated ESM2-3B + APC pool cache.
+
+    ``probe``: run a length-stratified N-sequence VRAM/time probe and
+    RETURN the measurements without extracting. ``max_len_cap``: cap the
+    pool's source length (pdb_crops_384 fallback when L > 384 blows the
+    VRAM / time budget).
+    """
+    from .data import ProteinFlowMonomerDataset
+
+    ds = ProteinFlowMonomerDataset(cfg, split)
+    n = len(ds)
+    if n == 0:
+        print(f"[CACHE3B] pool '{pool}' (split '{split}'): nothing to do.")
+        return None
+
+    unique: dict = {}
+    for i in range(n):
+        sha = sequence_checksum(ds.sequence(i))
+        if sha not in unique:
+            unique[sha] = i
+    uniq_indices = list(unique.values())
+    if max_len_cap is not None:
+        uniq_indices = [i for i in uniq_indices
+                        if ds.get_length(i) <= int(max_len_cap)]
+    uniq_lengths = [ds.get_length(i) for i in uniq_indices]
+    total_rows = sum(uniq_lengths)
+    total_apc = sum(L * L for L in uniq_lengths)
+    emb_gib = total_rows * ESM3B_EMBED_DIM * 2 / 2**30
+    apc_gib = total_apc / 2**30
+
+    if probe is not None:
+        probe = min(int(probe), len(uniq_indices))
+        sel = _stratified_limit_indices(list(range(len(uniq_indices))),
+                                        uniq_lengths, probe)
+        sel_lengths = [uniq_lengths[i] for i in sel]
+        batches = _pack_batches_3b(sel_lengths)
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats()
+        t0 = time.time()
+        done_rows = 0
+        for batch in batches:
+            seqs = [ds.sequence(uniq_indices[sel[i]]) for i in batch]
+            hiddens, _contacts = _extract_batch_3b(model, seqs, device)
+            done_rows += sum(len(s) for s in seqs)
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+        dt = time.time() - t0
+        peak = (torch.cuda.max_memory_allocated() / 2**30
+                if device.type == "cuda" else 0.0)
+        rows_s = done_rows / max(dt, 1e-6)
+        projected_s = total_rows / max(rows_s, 1e-6)
+        info = {
+            "probe_sequences": probe, "probe_rows": done_rows,
+            "probe_seconds": round(dt, 1), "rows_s": round(rows_s, 1),
+            "peak_vram_gib": round(peak, 2),
+            "unique_sequences": len(uniq_indices),
+            "total_rows": total_rows,
+            "projected_total_minutes": round(projected_s / 60.0, 1),
+            "emb_gib": round(emb_gib, 2), "apc_gib": round(apc_gib, 2),
+        }
+        print(f"[CACHE3B] PROBE pool '{pool}': {json.dumps(info)}")
+        return info
+
+    out_dir = cache_dir if cache_dir is not None else cfg.cache.dir
+    bin_path = Path(out_dir) / f"{pool}.bin"
+    if bin_path.exists() and not overwrite:
+        print(f"[CACHE3B] pool '{pool}': {bin_path} already exists; "
+              f"skipping (use --overwrite to redo).")
+        return None
+
+    print(f"[CACHE3B] pool '{pool}' (split '{split}'): {n} chains -> "
+          f"{len(uniq_indices)} UNIQUE sequences, "
+          f"{total_rows / 1e6:.2f}M rows -> {emb_gib:.2f} GiB emb + "
+          f"{apc_gib:.2f} GiB APC (dir: {out_dir}).")
+    check_disk_space(out_dir, int((emb_gib + apc_gib) * 2**30),
+                     cfg.cache.min_free_gb)
+
+    batches = _pack_batches_3b(uniq_lengths)
+    writer = DedupESM3BCacheWriter(out_dir, pool)
+
+    t0 = time.time()
+    done = 0
+    for batch in batches:
+        seqs = [ds.sequence(uniq_indices[i]) for i in batch]
+        shas = [sequence_checksum(s) for s in seqs]
+        hiddens, contacts = _extract_batch_3b(model, seqs, device)
+        for sha, hidden, cont in zip(shas, hiddens, contacts):
+            writer.append(sha, hidden, cont)
+        done += len(batch)
+        if done % 500 < len(batch):
+            print(f"[CACHE3B] pool '{pool}': {done}/{len(uniq_indices)} "
+                  f"unique ({time.time() - t0:.0f}s)")
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    writer.finalize(extra_meta={
+        "split": split,
+        "num_chains": n,
+        "filters": {"monomers_only": bool(cfg.data.monomers_only),
+                    "min_len": int(cfg.data.min_len),
+                    "max_len": int(max_len_cap or cfg.data.max_len),
+                    "max_missing_frac": float(cfg.data.max_missing_frac)},
+    })
+    print(f"[CACHE3B] pool '{pool}': DONE {len(uniq_indices)} unique seqs "
+          f"in {time.time() - t0:.0f}s -> {bin_path}")
 
 
 def _tokens_for_batch(model, seqs: List[str], device: torch.device):
@@ -499,6 +804,15 @@ def main() -> None:
     parser.add_argument("--cache-dir", type=str, default=None)
     parser.add_argument("--max-batch-tokens", type=int, default=16384)
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--esm3b", action="store_true",
+                        help="ESM2-3B Layer-36 + uint8 APC contacts "
+                             "(new-format dedup pool cache; Phase-9).")
+    parser.add_argument("--probe", type=int, default=None,
+                        help="With --esm3b --pool: length-stratified "
+                             "N-sequence VRAM/time probe (no extraction).")
+    parser.add_argument("--max-len-cap", type=int, default=None,
+                        help="With --esm3b --pool: cap the pool's source "
+                             "length (e.g. 384 fallback).")
     args = parser.parse_args()
 
     from .config import load_config
@@ -506,6 +820,21 @@ def main() -> None:
 
     device = torch.device(cfg.device if torch.cuda.is_available()
                           or cfg.device == "cpu" else "cpu")
+
+    if args.esm3b:
+        if not args.pool:
+            parser.error("--esm3b requires --pool (dedup pool protocol).")
+        print(f"[CACHE3B] loading frozen ESM-2 3B on {device} ...")
+        model, _alphabet = load_esm2_3b(device)
+        splits = args.splits or [cfg.data.train_split]
+        for split in splits:
+            extract_pool_3b(model, cfg, split, args.pool, device,
+                            cache_dir=args.cache_dir,
+                            probe=args.probe,
+                            max_len_cap=args.max_len_cap,
+                            overwrite=args.overwrite)
+        return
+
     print(f"[CACHE] loading frozen ESM-2 650M on {device} ...")
     model, _alphabet = load_esm2_650m(device)
 

@@ -41,6 +41,8 @@ from torch.utils.data import DataLoader, Dataset, Sampler
 from lora_baseline.data.trunk_cache import sequence_checksum
 
 from .cache_esm import EMBED_DIM, DedupLayer33CacheReader, Layer33CacheReader
+from .models.simplefold_dit import (UNK_INDEX, RESIDUE_TO_INDEX,
+                                     sequence_to_restype)
 
 BOND_MIN, BOND_MAX = 2.0, 4.5   # A; verified CA-CA plausibility window
 
@@ -112,6 +114,13 @@ class ProteinFlowMonomerDataset(Dataset):
         # reproducible (crop start seeded by dataset index).
         self.crop_len = crop_len
         self.deterministic_crops = bool(deterministic_crops)
+        # Phase-9 A_aug: variable crop lengths (UniformInt(crop_len_min,
+        # min(L, crop_len)) when L > crop_len; 0 -> fixed crop_len) and
+        # spatial crops (SimpleFold App. A / Boltz-1: L_c 3D-nearest
+        # valid residues around a random anchor, sequence order
+        # preserved, segment_ids broken at every index jump).
+        self.crop_len_min = int(getattr(d, "crop_len_min", 0) or 0)
+        self.spatial_crop_prob = float(getattr(d, "spatial_crop_prob", 0.0))
 
         parsed_dir = Path(d.parsed_dir)
         meta_path = parsed_dir / f"{split}_meta.json"
@@ -171,15 +180,26 @@ class ProteinFlowMonomerDataset(Dataset):
         return ca, msk
 
     # -- cropping ---------------------------------------------------------
-    def _crop_start(self, idx: int, mask_1d: np.ndarray) -> int:
-        """Random contiguous crop_len window with local missing fraction
+    def _sample_crop_len(self, L_src: int, rng) -> int:
+        """Window length: fixed crop_len (backwards compatible) or
+        UniformInt(crop_len_min, min(L_src, crop_len)) for A_aug."""
+        if self.crop_len_min > 0 and self.crop_len_min < self.crop_len:
+            hi = min(L_src, self.crop_len)
+            lo = min(self.crop_len_min, hi)
+            return int(rng.randint(lo, hi + 1))
+        return int(self.crop_len)
+
+    def _crop_start(self, idx: int, mask_1d: np.ndarray,
+                    crop_len: Optional[int] = None) -> int:
+        """Random contiguous crop window with local missing fraction
         <= max_missing_frac (fallback: the best-coverage window).
 
         Deterministic (seeded by idx) when ``deterministic_crops``;
         otherwise the global numpy RNG (DataLoader workers are seeded
         per-epoch, so training crops vary across epochs).
         """
-        L, C = len(mask_1d), self.crop_len
+        C = int(crop_len if crop_len is not None else self.crop_len)
+        L = len(mask_1d)
         max_start = L - C
         cum = np.concatenate([[0.0], np.cumsum(mask_1d)])
         starts = np.arange(max_start + 1)
@@ -193,37 +213,116 @@ class ProteinFlowMonomerDataset(Dataset):
             return int(rng.choice(np.flatnonzero(ok)))
         return int(starts[np.argmax(cov)])               # best coverage
 
+    def _spatial_crop(self, idx: int, ca: np.ndarray, mask_1d: np.ndarray,
+                      segment_ids: np.ndarray):
+        """SimpleFold App. A / Boltz-1 spatial crop (A_aug).
+
+        Pick a random valid anchor residue, select the L_c nearest
+        VALID residues by 3D CA distance, sort their original residue
+        indices ascending (sequence order preserved), slice
+        coords/restype/esm/apc, and recompute segment_ids so every
+        non-consecutive index jump (idx[k+1] != idx[k] + 1) increments
+        segment_id (prevents bogus 3.8 A bonds / fake chiral triples
+        across spatial jump boundaries). Returns (ca_s, mask_s, seg_s,
+        idx_sorted).
+        """
+        L_src = ca.shape[0]
+        if self.deterministic_crops:
+            rng = np.random.RandomState(int(idx))
+        else:
+            rng = np.random
+        L_c = self._sample_crop_len(L_src, rng)
+        valid_pos = np.flatnonzero(mask_1d > 0)
+        if len(valid_pos) == 0:
+            valid_pos = np.arange(L_src)
+        anchor = valid_pos[rng.randint(len(valid_pos))]
+        d = np.linalg.norm(ca - ca[anchor], axis=-1)
+        order = np.argsort(d[valid_pos], kind="stable")[:L_c]
+        idx_sorted = np.sort(valid_pos[order])
+        ca_s = ca[idx_sorted]
+        msk_s = mask_1d[idx_sorted]
+        # Segment ids: bond/gap breaks on the sliced chain PLUS a break
+        # at every non-consecutive original-index jump.
+        m_s, seg_base = compute_masks_and_segments(
+            ca_s, msk_s, self.cfg.data.min_bond_len,
+            self.cfg.data.max_bond_len)
+        jumps = np.zeros(len(idx_sorted), dtype=np.int64)
+        if len(idx_sorted) > 1:
+            jumps[1:] = (np.diff(idx_sorted) != 1).astype(np.int64)
+        seg_s = (seg_base + np.cumsum(jumps)).astype(np.int64)
+        return ca_s, m_s, seg_s, idx_sorted
+
     # -- dataset protocol -------------------------------------------------
     def __getitem__(self, idx: int) -> Dict:
         ca, msk = self._slice(idx)
         mask_1d, segment_ids = compute_masks_and_segments(
             ca, msk, self.cfg.data.min_bond_len, self.cfg.data.max_bond_len)
 
-        start = 0
+        # sel: original-residue index array of the emitted crop (None ->
+        # full chain). Contiguous crops are arange(start, start + L_c);
+        # spatial crops are the sorted 3D-nearest valid indices.
+        sel = None
+        sel_is_spatial = False
         if self.crop_len and ca.shape[0] > self.crop_len:
-            start = self._crop_start(idx, mask_1d)
-            ca = ca[start: start + self.crop_len]
-            mask_1d = mask_1d[start: start + self.crop_len]
-            segment_ids = segment_ids[start: start + self.crop_len]
+            do_spatial = (self.spatial_crop_prob > 0.0
+                          and (np.random.RandomState(int(idx)).rand()
+                               if self.deterministic_crops
+                               else np.random.rand())
+                          < self.spatial_crop_prob)
+            if do_spatial:
+                ca, mask_1d, segment_ids, sel = self._spatial_crop(
+                    idx, ca, mask_1d, segment_ids)
+                sel_is_spatial = True
+            else:
+                if self.deterministic_crops:
+                    rng = np.random.RandomState(int(idx))
+                else:
+                    rng = np.random
+                L_c = self._sample_crop_len(ca.shape[0], rng)
+                start = self._crop_start(idx, mask_1d, crop_len=L_c)
+                ca = ca[start: start + L_c]
+                mask_1d = mask_1d[start: start + L_c]
+                segment_ids = segment_ids[start: start + L_c]
+                sel = np.arange(start, start + L_c, dtype=np.int64)
 
         # Non-finite coords are excluded by mask_1d, but raw NaNs must not
         # survive into the item (NaN * 0 = NaN poisons masked sums).
         ca = np.where(np.isfinite(ca), ca, 0.0).astype(np.float32)
+        if sel is None:
+            sel = np.arange(ca.shape[0], dtype=np.int64)
 
+        # 21-class restype (20 standard AAs + UNK), sliced with the crop.
+        seq = self.sequence(idx)
+        rt = np.array([RESIDUE_TO_INDEX.get(c, UNK_INDEX) for c in seq],
+                      dtype=np.int64)[sel]
+
+        # True residue positions: ONLY spatial crops need them (the
+        # pair-bias relative separation |i-j| and RoPE are SHIFT-
+        # INVARIANT, so contiguous crops / full chains are exactly
+        # equivalent to sequential positions -- omitting the key keeps
+        # the compiled hot path on the shared [L, L] tables).
         item = {
             "coords": ca,
             "mask_1d": mask_1d,
             "segment_ids": segment_ids.astype(np.int64),
             "length": int(ca.shape[0]),
+            "restype": rt,
         }
+        if sel_is_spatial:
+            item["residue_index"] = sel.astype(np.int64)
         if self.cache is not None:
             if isinstance(self.cache, DedupLayer33CacheReader):
-                rows = self.cache.rows(sequence_checksum(self.sequence(idx)))
+                sha = sequence_checksum(seq)
+                rows = self.cache.rows(sha)
+                apc = (self.cache.apc(sha)
+                       if hasattr(self.cache, "apc") else None)
             else:
                 rows = self.cache.rows(idx)
-            if start > 0 or rows.shape[0] > item["length"]:
-                rows = rows[start: start + item["length"]]
+                apc = None
+            rows = rows[sel]
             item["esm_emb"] = np.array(rows, copy=True)
+            if apc is not None:
+                item["apc"] = np.array(apc[sel][:, sel], copy=True)
         return item
 
 
@@ -244,6 +343,10 @@ def collate_fn(batch: List[Dict], pad_multiple: int = 32,
     """
     B = len(batch)
     lengths = [item["coords"].shape[0] for item in batch]
+    # residue_index rides along ONLY when a spatial crop is present in
+    # the batch (shift-invariance makes it redundant otherwise; the
+    # compiled hot path stays on the shared [L, L] tables).
+    has_ridx = any("residue_index" in item for item in batch)
     if pad_to_len is not None:
         target = int(pad_to_len)
         L_max = ((target + pad_multiple - 1) // pad_multiple) * pad_multiple
@@ -254,17 +357,42 @@ def collate_fn(batch: List[Dict], pad_multiple: int = 32,
     coords = torch.zeros((B, L_max, 3), dtype=torch.float32)
     mask_1d = torch.zeros((B, L_max), dtype=torch.float32)
     segment_ids = torch.zeros((B, L_max), dtype=torch.long)
-    esm_emb = torch.zeros((B, L_max, EMBED_DIM), dtype=torch.uint16)
+    restype = torch.full((B, L_max), UNK_INDEX, dtype=torch.long)
+    residue_index = torch.zeros((B, L_max), dtype=torch.long) \
+        if has_ridx else None
     has_emb = any("esm_emb" in item for item in batch)
+    has_apc = any("apc" in item for item in batch)
+    esm_dim = (item["esm_emb"].shape[1] for item in batch
+               if "esm_emb" in item)
+    esm_dim = next(esm_dim, EMBED_DIM)
+    esm_emb = torch.zeros((B, L_max, esm_dim), dtype=torch.uint16)
+    apc = torch.zeros((B, L_max, L_max), dtype=torch.uint8) if has_apc \
+        else None
 
     for i, item in enumerate(batch):
         L = lengths[i]
         coords[i, :L] = torch.from_numpy(item["coords"]).float()
         mask_1d[i, :L] = torch.from_numpy(item["mask_1d"]).float()
         segment_ids[i, :L] = torch.from_numpy(item["segment_ids"]).long()
+        # Backwards compatibility: synthetic items without restype /
+        # residue_index fall back to UNK / sequential positions (the
+        # restype projection is masked by valid; unused when
+        # model.use_restype is false).
+        if "restype" in item:
+            restype[i, :L] = torch.from_numpy(
+                np.asarray(item["restype"], dtype=np.int64)).long()
+        if residue_index is not None:
+            if "residue_index" in item:
+                residue_index[i, :L] = torch.from_numpy(
+                    np.asarray(item["residue_index"], dtype=np.int64)).long()
+            else:
+                residue_index[i, :L] = torch.arange(L, dtype=torch.long)
         if has_emb and "esm_emb" in item:
             esm_emb[i, :L] = torch.from_numpy(
                 np.array(item["esm_emb"], copy=True))
+        if apc is not None and "apc" in item:
+            a = np.asarray(item["apc"], dtype=np.uint8)
+            apc[i, :L, :L] = torch.from_numpy(a)
 
     # Hard guarantee: batch tensors are finite.
     coords = torch.nan_to_num(coords, nan=0.0, posinf=0.0, neginf=0.0)
@@ -273,10 +401,15 @@ def collate_fn(batch: List[Dict], pad_multiple: int = 32,
         "coords": coords,            # [B, L, 3] fp32, Angstrom
         "mask_1d": mask_1d,          # [B, L]
         "segment_ids": segment_ids,  # [B, L]
+        "restype": restype,          # [B, L] long (UNK on padding)
         "lengths": lengths,
     }
+    if residue_index is not None:
+        out["residue_index"] = residue_index  # [B, L] long (spatial only)
     if has_emb:
-        out["esm_emb"] = esm_emb     # [B, L, 1280] bf16 bits (uint16 view)
+        out["esm_emb"] = esm_emb     # [B, L, esm_dim] bf16 bits (uint16)
+    if apc is not None:
+        out["apc"] = apc             # [B, L, L] uint8 probabilities * 255
     return out
 
 
@@ -319,14 +452,96 @@ class ClusterBalancedSampler(Sampler):
 # ---------------------------------------------------------------------------
 # Loaders
 # ---------------------------------------------------------------------------
-def build_train_loader(dataset: ProteinFlowMonomerDataset, cfg,
+class MixedTrainDataset(Dataset):
+    """Concatenation of two parsed-split datasets (Phase-9 B_afdb).
+
+    Indices [0, n_a) route to the primary (PDB crops) dataset; indices
+    [n_a, n_a + n_b) route to the mixed-in (AFDB) dataset. Each side
+    keeps its OWN cache pool reader.
+    """
+
+    def __init__(self, ds_a: ProteinFlowMonomerDataset,
+                 ds_b: ProteinFlowMonomerDataset):
+        self.ds_a = ds_a
+        self.ds_b = ds_b
+
+    def __len__(self) -> int:
+        return len(self.ds_a) + len(self.ds_b)
+
+    def __getitem__(self, idx: int) -> Dict:
+        if idx < len(self.ds_a):
+            return self.ds_a[idx]
+        return self.ds_b[idx - len(self.ds_a)]
+
+
+class MixedBatchSampler(Sampler):
+    """Every batch: (1 - frac) primary + frac mixed-in proteins.
+
+    Cluster-balanced within each side (uniform over cluster ids, uniform
+    within); epoch length = the shorter side's stream (the infinite
+    train-loop iterator re-creates it every epoch).
+    """
+
+    def __init__(self, dataset: MixedTrainDataset, batch_size: int,
+                 frac_b: float, seed: int = 42):
+        self.dataset = dataset
+        self.batch_size = int(batch_size)
+        self.frac_b = float(frac_b)
+        self.seed = int(seed)
+        self.n_b = max(1, int(round(self.frac_b * self.batch_size)))
+        self.n_a = max(1, self.batch_size - self.n_b)
+
+    def _stream(self, ds, rng, offset: int):
+        clusters: Dict[str, List[int]] = defaultdict(list)
+        for i, r in enumerate(ds.records):
+            clusters[str(r["cluster"])].append(i)
+        members = [v for v in clusters.values()]
+        order = rng.permutation(len(members))
+        out = []
+        for c in order:
+            m = members[c]
+            out.append(offset + m[rng.randint(len(m))])
+        return out
+
+    def __iter__(self) -> Iterator[List[int]]:
+        rng = np.random.RandomState(self.seed)
+        n_a = len(self.dataset.ds_a)
+        stream_a = self._stream(self.dataset.ds_a, rng, 0)
+        stream_b = self._stream(self.dataset.ds_b, rng, n_a)
+        n_batches = min(len(stream_a) // self.n_a,
+                        len(stream_b) // self.n_b)
+        for k in range(n_batches):
+            batch = stream_a[k * self.n_a:(k + 1) * self.n_a] \
+                + stream_b[k * self.n_b:(k + 1) * self.n_b]
+            rng.shuffle(batch)
+            yield batch
+
+    def __len__(self) -> int:
+        return min(len(self.dataset.ds_a) // self.n_a,
+                   len(self.dataset.ds_b) // self.n_b)
+
+
+def build_train_loader(dataset, cfg,
                        collate_with=None) -> DataLoader:
     """Shuffled (or cluster-balanced) loader over unique proteins.
 
     Multi-copy expansion happens in the flow, not in the loader.
+    MixedTrainDataset (Phase-9 B_afdb) uses MixedBatchSampler as a
+    BATCH sampler (it yields index LISTS -- passing it as ``sampler=``
+    would feed whole lists into dataset[__getitem__]): every batch is
+    (1 - mix_frac) primary + mix_frac AFDB proteins.
     """
     sampler = None
-    if getattr(cfg.data, "cluster_balanced", False):
+    batch_sampler = None
+    if isinstance(dataset, MixedTrainDataset):
+        batch_sampler = MixedBatchSampler(
+            dataset, int(cfg.training.batch_size),
+            float(getattr(cfg.data, "mix_frac", 0.5)),
+            seed=cfg.training.seed)
+        print(f"[DATA] MixedBatchSampler: {len(dataset.ds_a)} primary + "
+              f"{len(dataset.ds_b)} mixed-in chains, "
+              f"{batch_sampler.n_a}/{batch_sampler.n_b} per batch.")
+    elif getattr(cfg.data, "cluster_balanced", False):
         sampler = ClusterBalancedSampler(dataset, seed=cfg.training.seed)
         print(f"[DATA] ClusterBalancedSampler: {sampler.n_clusters} clusters "
               f"(uniform over clusters, uniform within).")
@@ -337,17 +552,25 @@ def build_train_loader(dataset: ProteinFlowMonomerDataset, cfg,
                          or cfg.data.max_len)
         print(f"[DATA] pad_to_max_len: fixed training batch length "
               f"L={pad_to_len} (zero variable-shape recompiles).")
-    return DataLoader(
-        dataset,
-        batch_size=int(cfg.training.batch_size),
-        shuffle=sampler is None,
-        sampler=sampler,
+    # batch_sampler is mutually exclusive with batch_size/shuffle/
+    # sampler/drop_last -- those kwargs must be OMITTED entirely.
+    common = dict(
         num_workers=int(cfg.data.num_workers),
         collate_fn=collate_with or (
             lambda b: collate_fn(b, cfg.data.pad_multiple, pad_to_len)),
         pin_memory=True,
         persistent_workers=int(cfg.data.num_workers) > 0,
+        prefetch_factor=(4 if int(cfg.data.num_workers) > 0 else None),
+    )
+    if batch_sampler is not None:
+        return DataLoader(dataset, batch_sampler=batch_sampler, **common)
+    return DataLoader(
+        dataset,
+        batch_size=int(cfg.training.batch_size),
+        shuffle=sampler is None,
+        sampler=sampler,
         drop_last=True,
+        **common,
     )
 
 
