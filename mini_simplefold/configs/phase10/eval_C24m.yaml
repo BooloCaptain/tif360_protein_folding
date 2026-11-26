@@ -1,0 +1,87 @@
+# Phase-10 final evaluation of the Phase-9 SO(3) champion C_24m on the
+# 174 'valid' monomers (ZERO test peeking): S=200, tau=0.01, K=5 SDE
+# (plus ODE via --sampler ode). Model/data/flow sections are verbatim
+# C_24m so the checkpoint loads bit-exactly; only eval_split and the
+# evaluation section differ.
+data:
+  train_split: train
+  val_split: valid
+  eval_split: valid
+  val_max_proteins: 174
+  min_len: 30
+  max_len: 512
+  monomers_only: false
+  crop_len: 128
+  max_missing_frac: 0.10
+  cluster_balanced: true
+  pool: pdb_crops_512
+  val_monomers_only: true
+  val_max_len: 128
+  val_crop_len: 0
+  pad_to_max_len: true
+  parsed_dir: mini_simplefold/parsed
+
+cache:
+  enabled: true
+  dir: /mnt/d/mini_simplefold_cache_3b
+  split: pdb_crops_512
+
+model:
+  use_pair_bias: true
+  use_qk_norm: true
+  use_chiral_pair_bias: true
+  use_chiral_1d: true
+  so3_equivariant: true
+  num_anchors: 16
+  use_plddt_head: false
+  esm_dim: 2560
+
+flow:
+  t_dist: logit_normal
+  t_unif_mix: 0.02
+  t_logit_mu: 0.2
+  t_logit_sigma: 1.4
+  use_kabsch_ot: false
+  use_rigid_align: false
+  self_cond_prob: 0.0
+  lambda_lddt: 1.5
+  lddt_schedule: constant
+  lambda_geom: 0.0
+  lambda_chiral: 0.5
+  chiral_schedule: t
+  lambda_plddt: 0.0
+  sampler: sde
+  tau: 0.01
+  sde_eta: 0.05
+  time_grid: log
+  sample_steps: 200
+  val_sample_steps: 100
+  eval_sample_steps: 200
+
+training:
+  seed: 42
+  total_steps: 30000
+  warmup_steps: 1000
+  lr: 1.0e-4
+  weight_decay: 1.0e-2
+  grad_clip: 1.0
+  ema_decay: 0.999
+  min_lr_ratio: 1.0
+  batch_size: 16
+  num_copies: 8
+  amp: true
+  compile: false
+  log_interval: 10
+  val_interval: 100000
+  checkpoint_interval: 100000
+  max_wall_seconds: 2400
+  val_wall_minutes: [10, 20, 30, 40]
+  val_step_milestones: [10000, 20000]
+  output_dir: mini_simplefold/runs/phase9_ablations/C_24m
+  resume: false
+
+evaluation:
+  num_samples: 5
+  sampler: sde
+  tau: 0.01
+  output_dir: mini_simplefold/runs/phase10_nonequiv/eval_C24m

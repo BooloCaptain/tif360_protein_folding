@@ -1,0 +1,99 @@
+# Phase-10 NE3_backbone_5atom: 5-Atom Hierarchical SimpleFold
+# (N, CA, C, O, vCB): 1-block local-attention Atom Encoder (ref_pos +
+# 4D axial RoPE, d_a=256, 4H, window 16) -> Grouping -> PairBiasEncoder
+# Residue Trunk (d=512, 16H, 12L, QK-Norm, 1D RoPE, AdaLN-Zero) ->
+# Ungrouping + skip -> 1-block symmetric Atom Decoder -> zero-init
+# 5-atom velocity readout (masked + zero-CoM). Appendix C.2 Rigid
+# Alignment over ALL valid atoms; smooth-LDDT mode probed (full
+# 640x640 first, ca_local fallback). bb5 sidecar on /mnt/d (v1 offsets
+# reused -> ESM2-3B cache attaches with zero re-extraction). 40-min
+# honest wall protocol, (16, 8) batching.
+data:
+  train_split: train
+  val_split: valid
+  eval_split: valid          # ZERO test peeking: final evals on valid
+  val_max_proteins: 174
+  min_len: 30
+  max_len: 512
+  monomers_only: false
+  crop_len: 128
+  max_missing_frac: 0.10
+  cluster_balanced: true
+  pool: pdb_crops_512
+  val_monomers_only: true
+  val_max_len: 128
+  val_crop_len: 0
+  pad_to_max_len: true
+  parsed_dir: mini_simplefold/parsed
+  bb5: true
+  parsed_bb5_dir: /mnt/d/mini_simplefold_parsed_bb5
+
+cache:
+  enabled: true
+  dir: /mnt/d/mini_simplefold_cache_3b
+  split: pdb_crops_512
+
+model:
+  d_model: 512
+  n_layers: 12
+  n_heads: 16
+  use_pair_bias: true
+  use_qk_norm: true
+  use_chiral_pair_bias: true
+  use_chiral_1d: true
+  so3_equivariant: false    # NE3 trunk is strictly non-equivariant
+  use_plddt_head: false
+  esm_dim: 2560
+  atom_dim: 256
+  atom_heads: 4
+  atom_window: 16
+
+flow:
+  t_dist: logit_normal
+  t_unif_mix: 0.02
+  t_logit_mu: 0.2
+  t_logit_sigma: 1.4
+  use_kabsch_ot: false
+  use_rigid_align: true      # SimpleFold Appendix C.2 (all valid atoms)
+  self_cond_prob: 0.0
+  lambda_lddt: 1.5
+  lddt_schedule: constant
+  lambda_geom: 0.0
+  lambda_chiral: 0.5
+  chiral_schedule: t
+  lambda_plddt: 0.0
+  sampler: sde
+  tau: 0.01
+  sde_eta: 0.05
+  time_grid: log
+  sample_steps: 200
+  val_sample_steps: 100
+  eval_sample_steps: 200
+  bb5_lddt_mode: ca_local    # probe: full 640x640 spilled to 12.72 GiB
+                             # (> 10.5 budget) -> CA-CA full + banded
+                             # (|i-j| <= 12) all-5-atom Smooth-LDDT
+
+training:
+  seed: 42
+  total_steps: 30000          # wall budget stops first
+  warmup_steps: 1000
+  lr: 1.0e-4
+  weight_decay: 1.0e-2
+  grad_clip: 1.0
+  ema_decay: 0.999
+  min_lr_ratio: 1.0           # CONSTANT lr after warmup (protocol)
+  batch_size: 8               # B_p (probe: (16,8) spilled to 11.2 GiB
+                             # even with ca_local; (8,8) = 6.25 GiB,
+                             # 239 ms/step, B_c=8 rotation averaging
+                             # preserved; (16,4) equal but B_c=4)
+  num_copies: 8               # B_c
+  amp: true
+  compile: true
+  log_interval: 10
+  val_interval: 100000        # only wall marks + step milestones
+  checkpoint_interval: 100000
+  max_wall_seconds: 2400      # 40 min TRUE active wall
+  val_wall_minutes: [10, 20, 30, 40]
+  val_step_milestones: [10000, 20000]
+  output_dir: mini_simplefold/runs/phase10_nonequiv/NE3_backbone_5atom
+  resume: false

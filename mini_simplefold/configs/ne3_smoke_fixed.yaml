@@ -1,0 +1,91 @@
+# Phase-10 NE3 smoke check: 3-minute-class 32-protein overfit
+# (1,500 steps, full random-SO(3) rotation augmentation ON). Mechanical
+# sanity gate before the 40-min full-data benchmark: the model must
+# climb cleanly (val_tm >= 0.70, L_tetra_pct >= 95%, mirror flips
+# <= 15%). Trains/validates on the 'valid' split pool (smoke only --
+# the benchmark runs use the real train split; zero test peeking).
+data:
+  train_split: valid
+  val_split: valid
+  eval_split: valid
+  val_max_proteins: 32
+  max_train_proteins: 32
+  min_len: 30
+  max_len: 128
+  monomers_only: true
+  crop_len: 0
+  max_missing_frac: 0.10
+  cluster_balanced: false
+  pool: valid
+  val_monomers_only: true
+  val_max_len: 128
+  val_crop_len: 0
+  pad_to_max_len: true
+  parsed_dir: mini_simplefold/parsed
+  bb5: true
+  parsed_bb5_dir: /mnt/d/mini_simplefold_parsed_bb5
+
+cache:
+  enabled: true
+  dir: /mnt/d/mini_simplefold_cache_3b
+  split: ""
+
+model:
+  d_model: 512
+  n_layers: 12
+  n_heads: 16
+  use_pair_bias: true
+  use_qk_norm: true
+  use_chiral_pair_bias: true
+  use_chiral_1d: true
+  so3_equivariant: false
+  use_plddt_head: false
+  esm_dim: 2560
+  atom_dim: 256
+  atom_heads: 4
+  atom_window: 16
+
+flow:
+  t_dist: logit_normal
+  t_unif_mix: 0.02
+  t_logit_mu: 0.2
+  t_logit_sigma: 1.4
+  use_kabsch_ot: false
+  use_rigid_align: true
+  self_cond_prob: 0.0
+  lambda_lddt: 1.5
+  lddt_schedule: constant
+  lambda_geom: 0.0
+  lambda_chiral: 0.5
+  chiral_schedule: t
+  lambda_plddt: 0.0
+  sampler: sde
+  tau: 0.01
+  sde_eta: 0.05
+  time_grid: log
+  sample_steps: 200
+  val_sample_steps: 100
+  eval_sample_steps: 200
+  bb5_lddt_mode: full
+
+training:
+  seed: 42
+  total_steps: 1500
+  warmup_steps: 100
+  lr: 1.0e-4
+  weight_decay: 1.0e-2
+  grad_clip: 1.0
+  ema_decay: 0.999
+  min_lr_ratio: 1.0
+  batch_size: 8
+  num_copies: 8
+  amp: true
+  compile: true
+  log_interval: 10
+  val_interval: 250
+  checkpoint_interval: 100000
+  max_wall_seconds: 0
+  val_wall_minutes: []
+  val_step_milestones: []
+  output_dir: mini_simplefold/runs/phase10_nonequiv/NE3_smoke_fixed
+  resume: false
