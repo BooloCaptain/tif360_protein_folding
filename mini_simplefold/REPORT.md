@@ -1308,3 +1308,300 @@ PYTHONPATH=$(pwd) python -m mini_simplefold.train \
 **Phase 9 STOPS here per guardrail** — no `test` evaluation was run on
 any ablation; the champion launch, its Stage-2 finetune, the test-set
 evaluation, and the multi-seed ensemble all await explicit sign-off.
+
+---
+
+# 10. Phase 10 — True Non-Equivariant SimpleFold Benchmark
+
+## 10.1 Pre-Registered Protocol
+
+Phase 10 tested strictly non-equivariant architectures against the two
+Phase-9 SO(3) champions under a 40-minute active-wall-clock protocol:
+- constant `lr = 1e-4` after 1,000 warmup steps;
+- seed `42`;
+- ESM2-3B cache `/mnt/d/mini_simplefold_cache_3b`;
+- PDB crop pool `pdb_crops_512`;
+- frozen `esm_dim = 2560`;
+- `t_mu = 0.2`, `t_sigma = 1.4`, `lambda_lddt = 1.5`,
+  `lambda_chiral = 0.5`, `use_rigid_align = true`;
+- validation on all 174 ProteinFlow `valid` monomers at
+  10/20/30/40 min and 10k/20k steps;
+- final non-equivariant comparison at `S = 200`, `tau = 0.01`, `K = 5`
+  for SDE and ODE;
+- no `test` peeking in Phase 10.
+
+The higher of C_24m and C_55m at the 40-minute wall mark was the
+pre-registered target:
+
+$$T_{\text{champ}} = \max(0.6804, 0.6623) = 0.6804.$$
+
+The viability gate required, simultaneously:
+- chirality R% ≥ 90.0%;
+- mirror flip percentage ≤ 15.0% and
+  `tm_mirror_inv - tm_mean <= 0.020`;
+- CA-CA bond error ≤ 0.08 Å;
+- clash ≤ 0.05.
+
+## 10.2 Appendix C.2 Rigid Alignment and Step-1 Tests
+
+Implemented `kabsch_align_proper(src, dst, mask)` in fp32 under
+`torch.no_grad()` in [mini_simplefold/flow.py](mini_simplefold/flow.py).
+The implementation:
+1. centers each masked atom cloud to zero CoM;
+2. computes covariance `H = src_c.T @ dst_c`;
+3. applies SVD `H = U S V.T`;
+4. enforces `det(R) = +1` by flipping the last column of `V` when
+   `det(V @ U.T) < 0`;
+5. returns a zero-CoM aligned cloud and never updates gradients through
+   the alignment.
+
+`flow.use_rigid_align` defaults to `false` and is wired into
+`training_step` when enabled:
+- `x1_hat = x_t + (1-t)*v_pred`;
+- `x1_aligned = kabsch_align_proper(x1, x1_hat.detach(), valid)`;
+- the FM target is recomputed as `x1_aligned - eps`;
+- LDDT and chirality remain against the original `x1`.
+
+The non-equivariant `Linear(d -> 3)` velocity head is now masked and
+centered to zero CoM over valid residues.
+
+Test evidence:
+- [mini_simplefold/tests/test_rigid_align.py](mini_simplefold/tests/test_rigid_align.py):
+  **8/8 passed**, covering exact SO(3) recovery, reflection refusal,
+  no Kabsch gradients, padding, [B,L,3] and [B,5L,3] shapes, and
+  finite bf16/compile gradients;
+- after the Phase-10 Step-1 changes, the full existing `mini_simplefold`
+  suite was green: **116/116 passed**.
+
+## 10.3 Candidate Probes
+
+| Candidate | Params | `(B_p,B_c)` | ms/step | Peak VRAM | `ca_local` or full LDDT |
+|---|---:|---|---:|---:|---|
+| NE1_strict_85m | 90.0M | (16,8) | 147.2 | 6.35 GiB | residue only |
+| NE2_pairbias_55m | 59.4M | (16,8) | 184.6 | 7.91 GiB | residue only |
+| NE3_backbone_5atom | 62.2M | (16,8) | 395.9 | 12.72 GiB | full all-5-atom spilled |
+| NE3_backbone_5atom | 62.2M | (16,8) | 370.2 | 11.20 GiB | ca_local spilled |
+| NE3_backbone_5atom | 62.2M | (8,8) | 239.2 | 6.25 GiB | ca_local fits |
+| NE3_backbone_5atom | 62.2M | (16,4) | 244.1 | 6.28 GiB | ca_local fits |
+
+NE3 used `(8,8)` for the smoke run, preserving `B_c = 8` for independent
+proper-rotation averaging while staying below the 10.5 GiB guardrail.
+
+## 10.4 NE1 — Strict SimpleFold-100M Residue Trunk
+
+NE1 was a C-alpha-only, pure-1D attention, non-equivariant 768-dim / 8
+layer / 12-head trunk with no chiral 1D features.
+
+10-minute mark:
+- val_tm 0.1576;
+- chirality R% 49.51%;
+- RMSD 11.51 Å;
+- bond err 4.4025 Å;
+- clash 2.4813.
+
+20-minute mark:
+- val_tm 0.1752;
+- gain from 10m to 20m `+0.0176`;
+- chirality R% 49.09%;
+- RMSD 10.99 Å;
+- bond err 4.5527 Å;
+- clash 1.8232.
+
+The registered early-stop rule was triggered: at 20 min,
+`val_tm < 0.18` and 10→20m gain was below `+0.02`. NE1 was stopped at
+step 7443 and classified as a **rotation-gate collapse**. It did not
+receive final SDE/ODE `K=5` evaluation.
+
+## 10.5 NE2 — Proteina + SimpleFold Pair-Bias Trunk
+
+NE2 used a non-equivariant C-alpha trunk, d=512, 12 layers, 16 heads,
+PairBiasEncoder, signed chiral pair features, signed chiral 1D features,
+and Fourier coordinate input.
+
+### 10.5.1 40-Minute Wall Marks
+
+| Step/mark | val_tm | RMSD | GDT | bond Å | clash | chirality R% |
+|---|---:|---:|---:|---:|---:|---:|
+| 10m / 3128 | 0.4248 | 7.623 | 0.366 | 0.2741 | 0.0365 | 56.18 |
+| 20m / 6240 | 0.6278 | 4.489 | 0.566 | 0.1568 | 0.0121 | 96.09 |
+| 30m / 9332 | 0.6667 | 4.056 | 0.608 | 0.1141 | 0.0055 | 98.02 |
+| 10k / 10000 | 0.6702 | 4.046 | 0.613 | 0.1039 | 0.0049 | 97.32 |
+| **40m / 12428** | **0.6788** | **3.957** | **0.623** | **0.0836** | **0.0039** | **97.28** |
+
+The 30→40m gain was `+0.0121` TM, versus C_55m's `+0.0177` over
+30→40m and C_24m's `+0.0100` over 30→40m in the 40-minute wall run.
+The actual validation regime changed slope calculation; NE2 exceeded
+C_55m at all comparable marks and led C_55m at 20k-equivalent / 10k
+comparisons.
+
+### 10.5.2 Final SDE Evaluation
+
+NE2's EMA `best.pt` was evaluated on all 174 `valid` monomers at
+`S=200, tau=0.01, K=5`, SDE:
+
+- tm_mean 0.6756;
+- tm_medoid 0.6783;
+- tm_oracle 0.7000;
+- tm_mirror_inv 0.6761;
+- mirror_flip_pct 2.6437%;
+- bond_len_err 0.0811 Å;
+- clash 0.0042;
+- chirality R% 97.2526%;
+- RMSD 3.9224 Å;
+- RMSF 0.8103 Å;
+- sigma_bar_d 0.4510.
+
+The mirror-invariant difference was:
+
+$$0.676148-0.675563 = 0.000585 \le 0.020.$$
+
+Mandatory-gate status:
+- chirality R%: PASS;
+- mirror flip / mirror-invariant difference: PASS;
+- bond err: **FAIL narrowly** (0.0811 > 0.080);
+- clash: PASS.
+
+Therefore NE2 failed 1/4 of the mandatory viability gates and could not
+be declared a gate-passing production recommendation, despite otherwise
+matching C_24m closely on TM and folding geometry.
+
+### 10.5.3 ODE Cross-Check
+
+NE2 ODE `S=200, K=5`:
+- tm_mean 0.5683;
+- tm_medoid 0.5976;
+- tm_oracle 0.6314;
+- tm_mirror_inv 0.5697;
+- mirror_flip_pct 4.9425%;
+- bond_len_err 0.1452 Å;
+- clash 0.01475;
+- chirality R% 97.4349%;
+- RMSF 2.7339 Å;
+- sigma_bar_d 1.7639.
+
+This confirms the SDE, not ODE, is the viable Phase-10 sampler regime.
+
+## 10.6 Champion Final Comparison
+
+Both champions were re-evaluated on all 174 `valid` monomers at
+`S=200, tau=0.01, K=5`, SDE:
+
+| Architecture | tm_mean | medoid | oracle | mirror_inv | flips | bond Å | clash | chir R% | RMSF | sigma_d |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| C_24m SO(3) | 0.6777 | 0.6825 | 0.7018 | 0.6787 | 4.023% | 0.0621 | 0.0044 | 97.773 | 1.040 | 0.5145 |
+| C_55m SO(3) | 0.6566 | 0.6631 | 0.6866 | 0.6578 | 3.908% | 0.0701 | 0.0103 | 97.253 | 1.114 | 0.5736 |
+
+The final NE2-vs-champion deltas on `tm_mean` were:
+
+- NE2 0.6756 vs C_24m 0.6777: `-0.0021`;
+- NE2 0.6756 vs C_55m 0.6566: `+0.0190`.
+
+## 10.7 NE3 — 5-Atom Hierarchical Backbone
+
+NE3 implementation and sidecar evidence:
+- `crd_bb` was verified as `(N, C, CA, O)` / canonical `RAW_TO_CANON
+  [0,2,1,3]`;
+- canonical sidecar stores `[N, CA, C, O, vCB]`;
+- `/mnt/d/mini_simplefold_parsed_bb5/` used 3.7 GiB;
+- train/valid/test bb5 sidecars contained 57.548M / 2.833M /
+  2.201M rows respectively;
+- zero chain parsing errors;
+- 100% CORN-sign L-tetra consistency over reported residues;
+- ESM2-3B cache attachment was verified in the bb5 data smoke;
+- first 113-residue valid item had N-CA median 1.457 Å and vCB-CA
+  median 1.521 Å.
+
+NE3 test coverage:
+- [mini_simplefold/tests/test_bb5.py](mini_simplefold/tests/test_bb5.py):
+  **11 CPU tests passed**, 1 CUDA compile test deselected in the
+  non-GPU test run;
+- tests cover ideal ref geometry, vCB/CORN sign, crd_bb reordering,
+  4D axial RoPE, local masking, grouping/ungrouping, rigid alignment,
+  banded LDDT, finite gradients, and checkpoint round-trip.
+
+A full all-5-atom 640×640 Smooth-LDDT mode exceeded VRAM at
+12.72 GiB; a `ca_local` fallback (full CA-CA LDDT plus
+`|i-j| <= 12` all-atom band) exceeded VRAM at 11.20 GiB for
+(16,8). `(8,8)` fit at 6.25 GiB / 239 ms per step and was selected.
+
+The 32-protein, 1500-step smoke did not pass:
+
+| step | val_tm | RMSD | bond Å | clash | chirality R% |
+|---|---:|---:|---:|---:|---:|
+| 250 | 0.1496 | 9.883 | 1.2754 | 0.2767 | 60.77 |
+| 500 | 0.3257 | 6.988 | 0.8699 | 0.0929 | 68.46 |
+| 750 | **0.3657** | 6.552 | 0.7051 | 0.0863 | 55.38 |
+| 1000 | 0.3545 | 6.595 | 0.6448 | 0.0998 | 64.62 |
+| 1250 | 0.3318 | 6.949 | 0.6187 | 0.1221 | 74.62 |
+| 1500 | 0.3509 | 6.803 | 0.5965 | 0.0997 | 63.08 |
+
+Peak smoke val_tm was 0.3657, below the required 0.70 gate, and the
+smoke also showed bond/clash failures. Per guardrail, the 40-minute NE3
+full-data benchmark was **not launched** and no production training was
+started.
+
+## 10.8 Explicit Decision Matrix Verdict
+
+### NE1
+**FALSIFIED AT CONSUMER SCALE / rotation-gate collapse.**
+- mandatory gate: FAIL (chirality 49%, bond 4.55 Å, clash 1.82);
+- 20m val_tm 0.1752 below 0.18;
+- 10→20m gain 0.0176 below 0.020;
+- early-stop rule triggered exactly as pre-registered.
+
+### NE2
+**VIABLE SECONDARY / tradeoff candidate; NOT a full gate pass.**
+- chirality: PASS;
+- mirrors: PASS;
+- bond err: FAIL narrowly by 0.0011 Å;
+- clash: PASS.
+- 40m val_tm 0.6788 trails C_24m 0.6804 by 0.0016 TM;
+- SDE K=5 tm_mean 0.6756 trails C_24m 0.6777 by 0.0021;
+- NE2 beats C_55m tm_mean by 0.0190;
+- NE2 reaches 0.6702 at the 10k step mark and 0.6788 at 40m;
+- ODE does not reach parity (tm_mean 0.5683).
+
+A strict mandatory-gate verdict is therefore **not recommendation**.
+NE2 is a viable tradeoff only if the 0.0811 Å bond difference is accepted,
+otherwise C_24m remains the accuracy and gate winner. It does not trigger
+a full recommended non-equivariant champion verdict because it fails the
+all-4 mandatory gate.
+
+### NE3
+**FALSIFIED before full-scale run.**
+- smoke peak tm 0.3657 < 0.55;
+- mandatory gate unverified and clearly negative in local geometry;
+- no 40-minute run, final evaluation, or 100k+ training.
+
+## 10.9 Pytest / Sidecar Verification Summary
+
+- Step-1 rigid-align suite: 8/8 passed;
+- existing full suite after rigid alignment: 116/116 passed;
+- 5-atom CPU suite: 11/11 passed, 1 CUDA compile test was deselected
+  in the last CPU-only run;
+- crd_bb order passed bond audit (N-CA 1.46, CA-C 1.52,
+  C-O 1.23, peptide C-N 1.33 Å within pre-registered tolerance);
+- bb5 sidecar: 3.7 GiB on `/mnt/d`, 0 parsing errors,
+  100% L-CORN over reported residues;
+- no test-split checkpoint selection or test-split peeking occurred.
+
+## 10.10 Recommended Production Spec
+
+Do not overwrite [mini_simplefold/configs/champion_v2.yaml](mini_simplefold/configs/champion_v2.yaml).
+The Phase-9 C_24m SO(3) champion remains the recommended production
+architecture for sign-off: it passes all local-geometry gates and has the
+strongest final SDE tm_mean (0.6777) on the 174 valid monomers.
+
+Recommended Phase-10 follow-up specification, not launched:
+- **NE2_pairbias_55m** as the strict non-equivariant comparison winner;
+- d=512, 12L, 16H, PairBias + signed chiral pair/1D features;
+- (16,8) batching, 184.6 ms/step, 7.91 GiB probe;
+- SDE 200 steps / tau 0.01 / K=5 final evaluation;
+- reduce bond error before production by >=0.0011 Å and re-pass 4/4
+  gates; no sign-off is implied by the Phase-10 40-minute run;
+- wall projections should use the measured 2400s run plus validation,
+  with 100k/150k and ensemble selections awaiting an explicit user
+  decision.
+
+**Phase 10 STOPPED before NE3 full data / production training per the
+smoke failure and user's stop instruction.**
