@@ -121,6 +121,42 @@ def kabsch_proper_rotation(P: torch.Tensor, Q: torch.Tensor,
     return torch.where(degenerate[:, None, None], eye, R)
 
 
+@torch.no_grad()
+def kabsch_align_proper(src: torch.Tensor, dst: torch.Tensor,
+                        mask: Optional[torch.Tensor] = None,
+                        ) -> torch.Tensor:
+    """SimpleFold Appendix C.2 proper-rotation rigid alignment.
+
+    Rotates ``src`` into the frame of ``dst`` with the BEST PROPER
+    rotation (det R = +1) over masked atoms, fp32, no gradient:
+
+      1. Center src / dst to zero CoM over ``mask``.
+      2. H = src_c^T dst_c; SVD H = U S V^T; d = sign(det(V U^T))
+         (+1 if 0); R = V diag(1, 1, d) U^T.
+      3. Return x_aligned = src_c @ R^T, masked to 0 on invalid rows.
+
+    Reflection refusal: d only flips the LAST column of V, so a mirror
+    target (dst = -src) is NEVER aligned away -- the optimal proper
+    rotation leaves a large residual RMSD (the whole point: rigid
+    alignment must not excuse handedness errors).
+
+    Works for any [B, N, 3] atom layout (C-alpha [B, L, 3] or 5-atom
+    backbone [B, 5*L, 3]).
+    """
+    src = src.float()
+    dst = dst.float()
+    B, N, _ = src.shape
+    if mask is None:
+        mask = src.new_ones(B, N)
+    mask = mask.float()
+    denom = mask.sum(dim=1).clamp(min=1.0)
+    src_mean = (src * mask[..., None]).sum(1) / denom[:, None]
+    src_c = (src - src_mean[:, None, :]) * mask[..., None]
+    R = kabsch_proper_rotation(src, dst, mask=mask)
+    aligned = torch.einsum("bnj,bij->bni", src_c, R)      # src_c @ R^T
+    return aligned * mask[..., None]
+
+
 # ---------------------------------------------------------------------------
 # Timestep sampling
 # ---------------------------------------------------------------------------
@@ -545,13 +581,28 @@ def training_step(model: MiniSimpleFoldDiT, batch: Dict[str, torch.Tensor],
     # ---------------- fp32 loss island ----------------
     with torch.autocast(device_type=device.type, enabled=False):
         v_pred_f = v_pred.float()
-        l_vel = velocity_mse_loss(v_pred_f, batch["v_target"], valid)
-
+        t_expand = t[:, None, None]
         # 1-step Euler clean estimate; DIFFERENTIABLE for the LDDT / geom
         # losses (SimpleFold's auxiliary losses shape the velocity field),
         # detached only for the pLDDT confidence target.
-        t_expand = t[:, None, None]
         x1_hat = batch["x_t"] + (1.0 - t_expand) * v_pred_f
+        if fl.use_rigid_align:
+            # SimpleFold Appendix C.2 proper-rotation rigid alignment:
+            # rotate the ground-truth x_1 into the PREDICTED frame with
+            # the best det = +1 rotation before the FM loss. Removes the
+            # (Bayes-irreducible for a non-equivariant trunk) global-
+            # rotation component of the velocity target. loss_lddt /
+            # loss_chiral stay against x_1 -- both are strictly
+            # SO(3)-invariant, and the proper-rotation constraint means
+            # rigid alignment NEVER excuses a mirror flip.
+            with torch.no_grad():
+                x1_aligned = kabsch_align_proper(
+                    batch["x1"], x1_hat.detach(), valid)
+            v_target = x1_aligned - batch["eps"].float()
+        else:
+            v_target = batch["v_target"]
+        l_vel = velocity_mse_loss(v_pred_f, v_target, valid)
+
         pred_ang = x1_hat * cfg.data.coord_scale
         true_ang = coords_ang.float().repeat_interleave(B_c, dim=0)
         valid_exp = valid

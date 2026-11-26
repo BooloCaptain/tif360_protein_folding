@@ -1253,7 +1253,15 @@ class MiniSimpleFoldDiT(nn.Module):
                 velocity = self.so3_head(h.float(), x_t.float(),
                                          valid.float())       # [B, L, 3]
         else:
+            # Non-equivariant readout (Phase-10 NE benchmark): masked
+            # AND strictly zero-CoM over valid residues -- x1_hat and
+            # the ODE/SDE trajectories stay centered (the sampler
+            # re-centers x after every step, so the mean-translation
+            # component of v is dead weight; matches SO3VelocityHead).
             velocity = self.vel_head(h) * valid[..., None]       # [B, L, 3]
+            denom_v = valid.sum(dim=1).clamp(min=1.0)
+            mean_v = (velocity.sum(dim=1) / denom_v[:, None])[:, None, :]
+            velocity = (velocity - mean_v) * valid[..., None]
 
         out = {"velocity": velocity, "latents": latents}
         if self.use_plddt_head:

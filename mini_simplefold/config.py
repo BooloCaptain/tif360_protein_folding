@@ -79,6 +79,15 @@ class DataConfig:
     # cluster-balanced within each side).
     mix_split: str = ""
     mix_frac: float = 0.5
+    # Phase-10 NE3: 5-atom backbone sidecar (N, CA, C, O, vCB) built by
+    # mini_simplefold.prepare_backbone (v1 offsets reused verbatim ->
+    # the ESM2-3B cache attaches with zero re-extraction).
+    bb5: bool = False
+    parsed_bb5_dir: str = "/mnt/d/mini_simplefold_parsed_bb5"
+    # Phase-10 NE3 smoke check: restrict the TRAIN dataset to the first
+    # N filtered records (0 = off; mechanical overfit test only -- the
+    # 40-min benchmark runs keep the full split).
+    max_train_proteins: int = 0
 
 
 @dataclass
@@ -158,6 +167,11 @@ class ModelConfig:
     # clean estimate feeds strictly invariant/chiral 1D features and
     # RBF + signed-chiral pair channels through ZERO-init projections.
     use_self_cond: bool = False
+    # Phase-10 NE3 (SimpleFold Section 2.3 / Table 5): 1-block local-
+    # attention Atom Encoder / Decoder around the residue trunk.
+    atom_dim: int = 256               # d_a
+    atom_heads: int = 4               # head_dim = 64 -> 4D axial RoPE
+    atom_window: int = 16             # local mask: |i - j| <= 16 residues
 
 
 @dataclass
@@ -177,6 +191,12 @@ class FlowConfig:
     # Coupling
     use_kabsch_ot: bool = False          # ablation only; independent eps is
     # required for the exact Tweedie score identity.
+    # SimpleFold Appendix C.2: recompute the flow-matching velocity
+    # target against the properly-rotated (det R = +1) rigid alignment
+    # of x_1 onto the 1-step clean estimate x1_hat (Phase-10
+    # non-equivariant benchmark; loss_lddt / loss_chiral stay against
+    # x_1 -- both strictly SO(3)-invariant).
+    use_rigid_align: bool = False
     self_cond_prob: float = 0.0          # strict SimpleFold default
     # Losses
     lambda_lddt: float = 1.0
@@ -222,6 +242,10 @@ class FlowConfig:
     # Separate step counts: fast periodic validation vs final evaluation.
     val_sample_steps: int = 100
     eval_sample_steps: int = 200
+    # Phase-10 NE3 smooth-LDDT mode: "full" = all-5-atom [B, 5L, 5L]
+    # (probe first: must stay under the VRAM budget) | "ca_local" =
+    # full CA-CA [B, L, L] + banded (|i-j| <= 12) all-5-atom LDDT.
+    bb5_lddt_mode: str = "full"
 
 
 @dataclass
@@ -329,6 +353,10 @@ class Config:
         if self.flow.sampler not in ("sde", "ode"):
             raise ValueError(
                 f"flow.sampler must be 'sde' | 'ode', got '{self.flow.sampler}'")
+        if self.flow.bb5_lddt_mode not in ("full", "ca_local"):
+            raise ValueError(
+                f"flow.bb5_lddt_mode must be 'full' | 'ca_local', got "
+                f"'{self.flow.bb5_lddt_mode}'")
         if self.flow.plddt_weight_mode not in ("high_t", "t_squared"):
             raise ValueError(
                 f"flow.plddt_weight_mode must be 'high_t' | 't_squared', "
